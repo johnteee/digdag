@@ -454,7 +454,10 @@ func (t *Task) group(body *config.Object) error {
 			}
 		case "_after", "_background":
 			// Validated by the parent when adding this group.
-		case "timezone", "schedule", "sla":
+		case "timezone":
+			// Only the workflow's own timezone counts, and compile has read it.
+			// Java ignores any value here, so an included file can carry one.
+		case "schedule", "sla":
 			if t.parent != nil {
 				return fmt.Errorf("%s is only supported at workflow level", f.Key)
 			}

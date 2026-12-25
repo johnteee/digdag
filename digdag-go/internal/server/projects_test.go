@@ -151,6 +151,50 @@ func TestRejectBrowserAndNonLocalRequests(t *testing.T) {
 	}
 }
 
+// Java loses the reset when it copies a successful task and shows the old
+// child again. Go keeps it, so a resumed task reads what a fresh one would.
+func TestResumeKeepsParameterReset(t *testing.T) {
+	var reads atomic.Int32
+	objects := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads.Add(1)
+		w.Header().Set("Content-Length", "9")
+	}))
+	defer objects.Close()
+	settings := directorySettings(t)
+	settings.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAA=="
+	trace := filepath.Join(t.TempDir(), "trace")
+	body := func(stop, extra string) []byte {
+		return []byte(fmt.Sprintf(`{"workflowId":"1","sessionTime":"2016-01-01T00:00:00Z","params":{"trace":%q,"target":%q,"stop":%q}%s}`, trace, objects.URL, stop, extra))
+	}
+	withStore(t, settings, func(f fixture) {
+		f.push(t, "demo", "one", `_export:
+  s3: {sibling: kept, last_object: {old: previous}}
++wait:
+  s3_wait>: bucket/file
+  endpoint: ${target}
+  timeout: 5s
+  path_style_access: true
++read:
+  sh>: |
+    echo '${s3.sibling} ${s3.last_object.metadata["Content-Length"]} ${typeof s3.last_object.old}' >> "$trace"
+    test "$stop" = no
+`)
+		for _, k := range []string{"access_key_id", "secret_access_key"} {
+			decode[struct{}](t, f.request("projects/1/secrets/aws.s3."+k, []byte(`{"value":"synthetic"}`)), 200)
+		}
+		f.finished(t, decode[attemptInfo](t, f.request("attempts", body("yes", "")), 200), false)
+	})
+	// Reopen the store: the reset must survive in history, not just in memory.
+	withStore(t, settings, func(f fixture) {
+		next := f.request("attempts", body("no", `,"retryAttemptName":"later","resume":{"mode":"failed","attemptId":"1"}`))
+		f.finished(t, decode[attemptInfo](t, next, 200), true)
+	})
+	checkEffects(t, trace, "kept 9 undefined\nkept 9 undefined\n")
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("resume repeated the metadata read: %d HEADs", n)
+	}
+}
+
 func TestProjectMetadataScope(t *testing.T) {
 	var reads atomic.Int32
 	objects := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

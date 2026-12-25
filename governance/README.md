@@ -1,6 +1,6 @@
 # Digdag behavior contracts
 
-Use this guide to decide what a refactor may change and how to compare a future Go implementation with Java. The unit of compatibility is a user scenario: **the same project, settings and actions must produce the same observable behavior**. A parser accepting a file is not sufficient.
+Use this guide to decide what a refactor may change and how to compare the experimental [Go implementation](../digdag-go) with Java. The [Go roadmap](ROADMAP.md) tracks what is not ported yet. The unit of compatibility is a user scenario: **the same project, settings and actions must produce the same observable behavior**. A parser accepting a file is not sufficient.
 
 ## Goals
 
@@ -53,6 +53,10 @@ Classify mixed settings by **effect**, not spelling. Map portable behavior witho
 
 **Characterize:** compare the merged task tree for the include example, and check that plain `yes`, `10:00:00` and date-like text do not become booleans, numbers or dates. These follow from the [loader](../digdag-core/src/main/java/io/digdag/core/config/YamlConfigLoader.java#L101) and [scalar resolver](../digdag-core/src/main/java/io/digdag/core/config/YamlTagResolver.java#L29), not the duplicate-key tests.
 
+**Characterized (0.10.6-SNAPSHOT, local `run`).** Both files in the include example set their own `timezone`. Java accepts [that key](../digdag-core/src/main/java/io/digdag/core/workflow/WorkflowCompiler.java#L25) on any group, including `_check`, `_do` and `_error` bodies, and ignores even an invalid value: tasks keep the workflow's timezone. Go does the same. Java also accepts and ignores `schedule`, `sla` and `_secrets` on a group. Go rejects those three because the author would otherwise expect a timer, an alert or a credential that never takes effect.
+
+**Decision for Go (2026-12-25).** Reject a workflow before its first task if an `_error` handler names an unsupported operator. Java [reports it](../digdag-core/src/main/java/io/digdag/core/agent/OperatorManager.java#L360) only when the handler runs, which is too late to handle the failure. As a result [treasuredata.dig](../examples/treasuredata.dig) succeeds on Java but not on Go. [TestRejectBeforeExecution](../digdag-go/cmd/digdag/main_test.go) covers the rejection. Java is unchanged.
+
 ### INV-CONFIG-001 Configuration precedence
 
 **Preserve (G06, G08).** An explicit config must not import unrelated defaults. Resolve inputs in stages, from lower to higher precedence:
@@ -88,7 +92,7 @@ Classify mixed settings by **effect**, not spelling. Map portable behavior witho
 | 2 | `--latest-revision --all` | Succeeds; all three revision 2 markers present. |
 | 3 | `--latest-revision --resume-from +step2+a` | Succeeds; `3-2a.out` and `3-2b.out`, not `3-1.out`. |
 
-**Open:** [the two inserts](../digdag-core/src/main/java/io/digdag/core/database/DatabaseSessionStoreManager.java#L2166) differ on `reset_store_params`. In the [reset probe](conformance/reset.dig) on Java 0.10.5.1 (`--memory`), `s3.last_object.stale` was absent after the original execution and `--all`, but returned as `previous` after `--resume`. The new metadata and sibling survived in all three reads. A downstream task can therefore see different inputs even when the right tasks were skipped. Reproduce with [`--case reset`](#cross-runtime-conformance) before changing replay. This is an observation, not a requirement to reproduce or fix the difference in Go. Maintainers decide.
+**Decision for Go (2026-12-25).** Keep a parameter reset when `--resume` reuses the task that made it. On Java [the two inserts](../digdag-core/src/main/java/io/digdag/core/database/DatabaseSessionStoreManager.java#L2166) differ on `reset_store_params`. In the [reset probe](conformance/reset.dig) on Java 0.10.5.1 and 0.10.6-SNAPSHOT (`--memory`), `s3.last_object.stale` was absent after the original execution and `--all`, but returned as `previous` after `--resume`. The new metadata and sibling survived in all three reads. A downstream task can therefore see different inputs even when the right tasks were skipped. Go gives a resumed task the same inputs as a fresh one; [TestResumeKeepsParameterReset](../digdag-go/internal/server/projects_test.go) also checks this after a server restart. This does not decide whether to change Java: reproduce with [`--case reset`](#cross-runtime-conformance) first.
 
 ### INV-RUN-001 Local resume
 
@@ -122,7 +126,7 @@ Run `python3 governance/check.py` from the repository root (Python 3.9+, standar
 
 The [checker](check.py) follows local links, checks heading and line bounds, resolves the guide's `Class` and `Class.method` links against JUnit 4 declarations, and joins the `--case` table to the contract IDs in the case data. Not every contract has a portable probe: scheduling currently uses Java tests.
 
-The [baseline](baseline.json) records SHA-256 fingerprints by goal, policy, contract with named checks, group inputs, individual case, driver and copied fixture. It ignores prose reflow, link destinations in rule text, JSON object order and marker order. Argument order and server attempt order matter. Driver and fixture changes, including comments, require review. The reset check protects the **experiment**, not a decision about the resumed value.
+The [baseline](baseline.json) records SHA-256 fingerprints by goal, policy, contract with named checks, group inputs, individual case, driver and copied fixture. It ignores prose reflow, link destinations in rule text, JSON object order and marker order. Argument order and server attempt order matter. Driver and fixture changes, including comments, require review. The reset check protects the **experiment**, not the [decision for Go](#inv-retry-001-server-retry) about the resumed value.
 
 - **Broken reference:** restore the link or test. Line numbers are checked for bounds, not meaning. Read the cited evidence.
 - **New, changed or missing fingerprint:** stop the refactor. Inspect the actual input and expectation diff, not just the digest. For an intentional change, submit the rationale and results on unchanged Java for separate maintainer review. Use the reported digest for each reviewed entry only; adding a case must not replace existing entries. There is no automatic refresh.
@@ -140,7 +144,7 @@ python3 governance/conformance/run.py pkg/digdag-0.10.6-SNAPSHOT.jar
 python3 governance/conformance/run.py --case parallel pkg/digdag-0.10.6-SNAPSHOT.jar /path/to/candidate
 ```
 
-Requires Python 3.9+ (standard library), POSIX shell tools, writable `/tmp` and loopback sockets. Each group uses a private home and workspace, UTC and `2016-01-01`. Server groups start their own `--memory` server and local agent on the same host. They never need an existing database, account or cloud credentials.
+CI runs every group against the Go executable alone, without a Java comparison. Requires Python 3.9+ (standard library), POSIX shell tools, writable `/tmp` and loopback sockets. Each group uses a private home and workspace, UTC and `2016-01-01`. Server groups start their own `--memory` server and local agent on the same host. They never need an existing database, account or cloud credentials.
 
 Record the runtime as well as the build. For example, the released 0.10.5.1 jar ran `reset` on JDK 15, but on JDK 8u492 failed in `AESGCMSecretCrypto.decryptSecret` (`ByteBuffer.limit` linkage error) before reaching the fixture. An incomplete attempt is not evidence about replay.
 
@@ -154,7 +158,7 @@ The [case data](conformance/cases.json) gives the contract IDs, arguments and ex
 | `retry` | Push revisions as `retry.dig`; always retry the original failure. Supply a new `outdir` per attempt. Check terminal task states, markers, revision, session and attempt IDs, CLI conflict and HTTP 409, including a duplicate retry name. |
 | `reset` | [Seed an old child](conformance/reset.dig) of `s3.last_object`. `s3_wait>` reads a three-byte file by HTTP HEAD from a private loopback fixture using synthetic project secrets. The first downstream read fails deliberately after recording its values. Compare `--all` with `--resume`, checking the latter performed no new HEAD and still sees the metadata and sibling. This tests parameter replay, not AWS interoperability. |
 
-A nonzero exit means a failed check, incomplete run, or `REVIEW` for different observations between builds. `OBSERVED` reports the unresolved reset case: fresh execution must remove the old child, but whether it reappears after resume is a maintainer decision. Even matching observations do not settle intent. Record both build revisions and the selected groups. A single build exercising these examples is not proof of parity.
+A nonzero exit means a failed check, incomplete run, or `REVIEW` for different observations between builds. `OBSERVED` reports the reset case: fresh execution must remove the old child, but the runner accepts either result after resume. Comparing Java with Go therefore ends in `REVIEW reset`. Only `resumed: previous` on Java with `resumed: absent` on Go is the [accepted difference](#inv-retry-001-server-retry); `previous` on Go is a regression. Any other `REVIEW` needs a decision; even matching observations do not settle intent. Record both build revisions and the selected groups. A single build exercising these examples is not proof of parity.
 
 ### Focused Java checks
 

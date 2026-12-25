@@ -39,6 +39,62 @@ func TestSelectionUsesDependenciesNotDeclarationRange(t *testing.T) {
 	expectFile(t, "other", "ready\n")
 }
 
+func TestNestedTimezoneDoesNotChangeTheSession(t *testing.T) {
+	t.Chdir(project(t))
+	for _, zone := range []string{"Asia/Tokyo", "Not/AZone", "{a: b}", ""} {
+		write(t, "job.dig", `timezone: America/New_York
++group:
+  timezone: `+zone+`
+  +show: {sh>: 'echo "group ${timezone} ${session_local_time}" >> trace'}
++check:
+  sh>: "true"
+  _check:
+    timezone: `+zone+`
+    +show: {sh>: 'echo "check ${timezone}" >> trace'}
++do:
+  if>: true
+  _do:
+    timezone: `+zone+`
+    +show: {sh>: 'echo "do ${timezone}" >> trace'}
++fail:
+  fail>: expected
+  _error:
+    timezone: `+zone+`
+    +show: {sh>: 'echo "error ${timezone}" >> trace'}
+`)
+		invoke(t, "expected", "job", "-t", "2016-01-01", "--rerun")
+		expectFile(t, "trace", "group America/New_York 2016-01-01 00:00:00\ncheck America/New_York\ndo America/New_York\nerror America/New_York\n")
+		if err := os.Remove("trace"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// The behavior contract names this example. Both included files declare a
+// timezone of their own.
+func TestIncludeExample(t *testing.T) {
+	examples, err := filepath.Abs("../../../examples")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pythonProject(t)
+	if err := os.CopyFS("tasks", os.DirFS(filepath.Join(examples, "tasks"))); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"include.dig", "basic.dig", "conditions.dig"} {
+		data, err := os.ReadFile(filepath.Join(examples, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, name, string(data))
+	}
+	out := localOutput(t, "run", "include", "-t", "2016-01-01")
+	first, last := "this task runs first.\nthis task runs next.\n", "\nusing file: output.bz2\n"
+	if !strings.HasPrefix(out, first) || !strings.HasSuffix(out, last) {
+		t.Errorf("expected basic.dig, then the choice from conditions.dig: %q", out)
+	}
+}
+
 func TestPositionalSubtreeAndScopedExports(t *testing.T) {
 	t.Chdir(project(t))
 	write(t, "job.dig", `_export:
