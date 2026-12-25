@@ -38,3 +38,16 @@ jobs:
         CI_NODE_TOTAL: 10
         BUILD_IMAGE: digdag/digdag-build:20210121T160201-c21ea363746ab5ef7f7503a1a6212a37b79a9943
 
+  governance:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - name: Check behavior contracts and conformance inputs
+      run: python3 governance/check.py
+    - name: Exercise governance failure cases
+      run: python3 -B -m unittest governance.test_check
+

@@ -1,0 +1,30 @@
++prepare:
+  py>: helper.store_v
+  value: prepare
+
++fork:
+  _parallel: true
+  +a:
+    +gate:
+      sh>: sh wait.sh ${first} a
+    +store:
+      py>: helper.store_v
+      value: a
+    +publish:
+      sh>: echo a >> order.out && echo ${v} > a.out
+  +b:
+    +gate:
+      sh>: sh wait.sh ${first} b
+    +store:
+      py>: helper.store_v
+      value: b
+    +publish:
+      sh>: echo b >> order.out && echo ${v} > b.out
+  +c:
+    +gate:
+      sh>: sh wait.sh a && sh wait.sh b
+    +read:
+      sh>: echo ${v} > c.out
+
++join:
+  sh>: echo ${v} > join.out

@@ -18,6 +18,8 @@ The list of release note is [here](https://github.com/treasure-data/digdag/tree/
 
 ## Development
 
+Before refactoring Digdag or porting its behavior, read the [behavior contracts and focused checks](governance/README.md).
+
 ### Prerequirements
 
 * JDK 8

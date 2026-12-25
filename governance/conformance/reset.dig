@@ -1,0 +1,20 @@
+_export:
+  s3:
+    sibling: kept
+    last_object:
+      stale: previous
+
++seed:
+  sh>: echo '${s3.last_object.stale}' > '${outdir}/seed.out'
+
++replace:
+  s3_wait>: conformance/object
+  endpoint: ${fixture_endpoint}
+  path_style_access: true
+  timeout: 10s
+
++read:
+  sh>: |
+    echo '${s3.sibling} ${s3.last_object.metadata["Content-Length"]}' > '${outdir}/metadata.out'
+    echo '${typeof s3.last_object.stale === "undefined" ? "absent" : s3.last_object.stale}' > '${outdir}/old.out'
+    test '${stop}' = no

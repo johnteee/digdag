@@ -1,0 +1,86 @@
+{
+  "config": {
+    "contracts": ["INV-CONFIG-001", "INV-WORKFLOW-001"],
+    "default": "params.param1=default\nparams.param2=default\nparams.param3=default\nparams.param4=default\nparams.home_only=present\nparams.x=file\n",
+    "explicit": "params.param3=explicit\nparams.param4=explicit\nparams.x=file\n",
+    "yaml": "x: yaml\nnested:\n  key: from_yaml\n  sibling: preserved\n",
+    "cases": [
+      {
+        "name": "default",
+        "env": "params.param2=env\nparams.param3=env\nparams.param4=env",
+        "args": ["-X", "params.param3=system", "-X", "params.param4=system", "-p", "param4=cli", "-P", "params.yml"],
+        "outputs": {"param1": "default", "param2": "env", "param3": "system", "param4": "cli", "home": "present", "x": "yaml", "nested": "from_yaml preserved"}
+      },
+      {
+        "name": "explicit",
+        "env": "params.param1=env\nparams.param2=env\nparams.param3=env\nparams.param4=env",
+        "args": ["--config", "explicit.properties", "-X", "params.param2=system", "-X", "params.param3=system", "-X", "params.param4=system", "-p", "param4=cli", "-p", "x=cli", "-p", "nested.key=leaf", "-P", "params.yml"],
+        "outputs": {"param1": "env", "param2": "system", "param3": "explicit", "param4": "cli", "home": "absent", "x": "cli", "nested": "leaf preserved"}
+      }
+    ]
+  },
+  "parallel": {
+    "contracts": ["INV-PARAM-001"],
+    "cases": [
+      {
+        "name": "fork-and-dag",
+        "workflow": "params_visibility.dig",
+        "args": [],
+        "outputs": {
+          "simple_export": "simple_export", "export_overwrite": "export_overwrite",
+          "simple_store": "simple_store", "store_overwrite": "store_overwrite",
+          "parallel_store_fork_a": "a", "parallel_store_fork_b": "b", "parallel_store_fork_c": "prepare",
+          "parallel_store_fork_join": "b", "dag_store_join": "c"
+        }
+      },
+      {
+        "name": "a-first",
+        "workflow": "ordered.dig",
+        "args": ["-p", "first=a"],
+        "outputs": {"order": "a\nb", "a": "a", "b": "b", "c": "prepare", "join": "b"}
+      },
+      {
+        "name": "b-first",
+        "workflow": "ordered.dig",
+        "args": ["-p", "first=b"],
+        "outputs": {"order": "b\na", "a": "a", "b": "b", "c": "prepare", "join": "b"}
+      }
+    ]
+  },
+  "local": {
+    "contracts": ["INV-RUN-001"],
+    "seed": ["seq1", "seq2", "seq3", "par1", "par2", "par3", "last"],
+    "cases": [
+      {"name": "repeat", "args": [], "markers": []},
+      {"name": "rerun", "args": ["--rerun"], "markers": ["seq1", "seq2", "seq3", "par1", "par2", "par3", "last"]},
+      {"name": "start", "args": ["--start", "+seq2"], "markers": ["seq2", "seq3", "par1", "par2", "par3", "last"]},
+      {"name": "goal", "args": ["--goal", "+seq2"], "markers": ["seq2"]},
+      {"name": "group-goal", "args": ["--goal", "+par"], "markers": ["par1", "par2", "par3"]},
+      {"name": "nested-goal", "args": ["--goal", "+par2+nest"], "markers": ["par2"]},
+      {"name": "start-end", "args": ["--start", "+seq2", "--end", "+seq3"], "markers": ["seq2"]},
+      {"name": "rerun-end", "args": ["--rerun", "--end", "+seq3"], "markers": ["seq1", "seq2"]}
+    ]
+  },
+  "retry": {
+    "contracts": ["INV-SESSION-001", "INV-RETRY-001"],
+    "tasks": ["+retry+step1", "+retry+step2+a", "+retry+step2+b"],
+    "cases": [
+      {"name": "original", "push": 1, "args": [], "revision": 1, "success": false, "markers": ["1-1", "1-2a"]},
+      {"name": "keep", "push": 2, "args": ["--keep-revision", "--all"], "revision": 1, "success": false, "markers": ["1-1", "1-2a"]},
+      {"name": "resume", "args": ["--latest-revision", "--resume"], "revision": 2, "success": true, "markers": ["2-2b"]},
+      {"name": "all", "args": ["--latest-revision", "--all"], "revision": 2, "success": true, "markers": ["2-1", "2-2a", "2-2b"]},
+      {"name": "from", "push": 3, "args": ["--latest-revision", "--resume-from", "+step2+a"], "revision": 3, "success": true, "markers": ["3-2a", "3-2b"]}
+    ]
+  },
+  "reset": {
+    "contracts": ["INV-RETRY-001", "INV-PARAM-001"],
+    "tasks": ["+reset+seed", "+reset+replace", "+reset+read"],
+    "outputs": {"seed": "previous", "metadata": "kept 3", "old": "absent"},
+    "observations": ["absent", "previous"],
+    "cases": [
+      {"name": "original", "args": ["-p", "stop=yes"], "success": false, "markers": ["seed", "metadata", "old"]},
+      {"name": "fresh", "args": ["--keep-revision", "--all", "-p", "stop=no"], "success": true, "markers": ["seed", "metadata", "old"]},
+      {"name": "resumed", "args": ["--keep-revision", "--resume", "-p", "stop=no"], "success": true, "markers": ["metadata", "old"], "observe": "old"}
+    ]
+  }
+}

@@ -1,0 +1,7 @@
+!include : params.dig
+
++extra:
+  sh>: |
+    echo '${typeof home_only === "undefined" ? "absent" : home_only}' > home.out
+    echo '${x}' > x.out
+    echo '${nested.key} ${nested.sibling}' > nested.out
