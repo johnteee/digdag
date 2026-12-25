@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -17,6 +18,8 @@ func TestMain(m *testing.M) {
 		return
 	}
 	time.Local = time.UTC
+	// Many Linux accounts use 002, but logs reject a group-writable TempDir.
+	syscall.Umask(0022)
 	os.Exit(m.Run())
 }
 

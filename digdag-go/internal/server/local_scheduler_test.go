@@ -23,6 +23,8 @@ func TestMain(m *testing.M) {
 		}
 		return
 	}
+	// Many Linux accounts use 002, but logs reject a group-writable TempDir.
+	syscall.Umask(0022)
 	os.Exit(m.Run())
 }
 

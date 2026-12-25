@@ -51,3 +51,40 @@ jobs:
     - name: Exercise governance failure cases
       run: python3 -B -m unittest governance.test_check
 
+  go:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: digdag-go
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        persist-credentials: false
+    - uses: actions/setup-go@v7
+      with:
+        # Uses the patched toolchain line, not the minimum language version.
+        go-version-file: digdag-go/go.mod
+        cache-dependency-path: digdag-go/go.sum
+    - name: Check formatting, module files and vet
+      run: |
+        gofmt -l . | tee /dev/stderr | (! grep -q .)
+        go mod tidy -diff
+        go vet ./...
+    - name: Run tests with private PostgreSQL and Redis servers
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y postgresql redis-server
+        # Without these variables the database tests skip instead of failing.
+        export DIGDAG_TEST_PG_BIN="$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)"
+        export DIGDAG_TEST_REDIS_BIN=/usr/bin
+        test -x "$DIGDAG_TEST_PG_BIN/initdb"
+        go test -race -count=1 ./...
+    - name: Run the conformance cases against the executable
+      run: |
+        go build -o build/digdag-go ./cmd/digdag
+        python3 ../governance/conformance/run.py build/digdag-go
+    - name: Check for reachable vulnerabilities
+      run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
