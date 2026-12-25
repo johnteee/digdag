@@ -5,6 +5,7 @@ import com.google.common.base.Function;
 import com.google.common.base.Optional;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Iterables;
 import com.google.inject.Inject;
 import com.google.inject.Injector;
 import com.google.inject.Scopes;
@@ -220,7 +221,8 @@ public class Run
     private static final DateTimeFormatter SESSION_STATE_TIME_DIRNAME_FORMATTER =
         DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmssxx", ENGLISH);
 
-    private static final List<Long> USE_ALL = null;
+    // An empty selection means no tasks; null leaves the selection unrestricted.
+    private static final Iterable<Long> USE_ALL = null;
 
     protected DigdagEmbed.Bootstrap setupBootstrap(Properties systemProps)
     {
@@ -440,65 +442,35 @@ public class Run
             logger.info("Using session {}.", resumeStatePath);
         }
 
-        // process --rerun, --start, --goal, and --end options
-        List<Long> resumeStateFileEnabledTaskIndexList = USE_ALL;
-        List<Long> runTaskIndexList = USE_ALL;
-        if (runStartStop != null) {
-            // --goal
-            long taskIndex = TaskMatchPattern.compile(runStartStop).findIndex(tasks);
-            TaskTree taskTree = makeIndexTaskTree(tasks);
-            // tasks before this: resume
-            // the others (tasks after this and this task): force run
-            resumeStateFileEnabledTaskIndexList = new ArrayList<>(
-                    taskTree.getRecursiveParentsUpstreamChildrenIdListFromFar(taskIndex)
-                    );
-            // tasks before this: run
-            // children tasks: run
-            // this task: run
-            // the others (tasks after this): skip
-            runTaskIndexList = new ArrayList<>();
-            runTaskIndexList.addAll(taskTree.getRecursiveParentsUpstreamChildrenIdListFromFar(taskIndex));
-            runTaskIndexList.addAll(taskTree.getRecursiveChildrenIdList(taskIndex));
-            runTaskIndexList.add(taskIndex);
-        }
-        if (runStart != null) {
-            long startIndex = TaskMatchPattern.compile(runStart).findIndex(tasks);
-            TaskTree taskTree = makeIndexTaskTree(tasks);
-            // tasks before this: resume
-            // the others (tasks after this and this tasks): force run
-            resumeStateFileEnabledTaskIndexList = new ArrayList<>(
-                    taskTree.getRecursiveParentsUpstreamChildrenIdListFromFar(startIndex)
-                    );
+        Iterable<Long> resumeTaskIndexes = USE_ALL;
+        Iterable<Long> runTaskIndexes = USE_ALL;
+        TaskTree taskTree = null;
+
+        // Both --start and --goal may reuse saved results only for prerequisites.
+        String startPattern = runStartStop != null ? runStartStop : runStart;
+        if (startPattern != null) {
+            long startIndex = TaskMatchPattern.compile(startPattern).findIndex(tasks);
+            taskTree = makeIndexTaskTree(tasks);
+            resumeTaskIndexes = taskTree.getRecursiveParentsUpstreamChildrenIdListFromFar(startIndex);
+            if (runStartStop != null) {
+                // --goal also limits execution to the prerequisites and the target subtree.
+                runTaskIndexes = Iterables.concat(resumeTaskIndexes,
+                        taskTree.getRecursiveChildrenIdList(startIndex), ImmutableList.of(startIndex));
+            }
         }
         if (rerunAll) {
-            // all tasks: force run
-            resumeStateFileEnabledTaskIndexList = ImmutableList.of();
+            resumeTaskIndexes = ImmutableList.of();
         }
         if (runEnd != null) {
             long endIndex = TaskMatchPattern.compile(runEnd).findIndex(tasks);
-            TaskTree taskTree = makeIndexTaskTree(tasks);
-            // tasks before this: run
-            // the others (tasks after this and this task): skip
-            runTaskIndexList = new ArrayList<>(
-                    taskTree.getRecursiveParentsUpstreamChildrenIdListFromFar(endIndex)
-                    );
+            if (taskTree == null) {
+                taskTree = makeIndexTaskTree(tasks);
+            }
+            runTaskIndexes = taskTree.getRecursiveParentsUpstreamChildrenIdListFromFar(endIndex);
         }
 
-        Set<String> resumeStateFileEnabledTaskNames =
-            (resumeStateFileEnabledTaskIndexList == USE_ALL)
-            ? null
-            : ImmutableSet.copyOf(
-                    resumeStateFileEnabledTaskIndexList.stream()
-                    .map(index -> tasks.get(index.intValue()).getFullName())
-                    .collect(Collectors.toList()));
-
-        Set<String> runTaskNames =
-            (runTaskIndexList == USE_ALL)
-            ? null
-            : ImmutableSet.copyOf(
-                    runTaskIndexList.stream()
-                    .map(index -> tasks.get(index.intValue()).getFullName())
-                    .collect(Collectors.toList()));
+        Set<String> resumableTaskNames = taskNames(tasks, resumeTaskIndexes);
+        Set<String> runTaskNames = taskNames(tasks, runTaskIndexes);
 
         this.skipTaskReports = (fullName) -> {
             if (noSave) {
@@ -508,7 +480,7 @@ public class Run
                 if (runTaskNames != null && !runTaskNames.contains(fullName)) {
                     return TaskResult.empty(overrideParams.getFactory());
                 }
-                else if (resumeStateFileEnabledTaskNames == null || resumeStateFileEnabledTaskNames.contains(fullName)) {
+                else if (resumableTaskNames == null || resumableTaskNames.contains(fullName)) {
                     return rsm.readSuccessfulTaskReport(resumeStatePath, fullName);
                 }
                 else {
@@ -531,6 +503,18 @@ public class Run
         }
 
         return attempt;
+    }
+
+    private static Set<String> taskNames(WorkflowTaskList tasks, Iterable<Long> indexes)
+    {
+        if (indexes == USE_ALL) {
+            return null;
+        }
+        ImmutableSet.Builder<String> names = ImmutableSet.builder();
+        for (Long index : indexes) {
+            names.add(tasks.get(index.intValue()).getFullName());
+        }
+        return names.build();
     }
 
     private static TaskTree makeIndexTaskTree(WorkflowTaskList tasks)
