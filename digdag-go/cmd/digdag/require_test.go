@@ -1,0 +1,99 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestInterruptedFirstWait(t *testing.T) {
+	// Signal only the child running the CLI, never the shared test process.
+	if os.Getenv("DIGDAG_TEST_WAIT_CHILD") == "1" {
+		invoke(t, "run interrupted", "job", "--session", "2016-01-01", "-p", "duration=1h")
+		return
+	}
+	t.Chdir(project(t))
+	write(t, "job.dig", "+pause: {wait>: '${duration}', blocking: true}\n+after: {sh>: printf X >> trace}\n")
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe, "-test.run=^TestInterruptedFirstWait$")
+	cmd.Env = append(os.Environ(), "DIGDAG_TEST_WAIT_CHILD=1")
+	cmd.Stdout = os.Stdout
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	lines := bufio.NewScanner(stderr)
+	for lines.Scan() {
+		if strings.Contains(lines.Text(), "+job+pause: wait>") {
+			if err := cmd.Process.Signal(os.Interrupt); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+	expectMissing(t, "trace")
+	invoke(t, "", "job", "-p", "duration=1s")
+	expectFile(t, "trace", "X")
+}
+
+func TestLocalRequireScopeAndResume(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "parent.dig", `_export: {private_value: hidden}
++deps:
+  _parallel: true
+  +one: {require>: child, project_name: default, params: {value: '${source}'}}
+  +two: {_type: require, _command: child, project_id: 1, params: {value: '${source}'}}
++after: {sh>: 'echo "$task_name $session_id $attempt_id ${typeof value}" >> trace'}
+`)
+	write(t, "child.dig", `schedule: {hourly>: '00:00'}
++emit:
+  sh>: echo "$task_name $session_id $attempt_id $project_id $source $value ${typeof private_value} $last_session_time $next_session_time" >> trace
+`)
+	args := []string{"parent", "--session", "2016-01-01", "--max-task-threads", "1", "-p", "source=cli"}
+	invoke(t, "", args...)
+	const trace = "+child+emit 2 2 1 cli cli undefined 2015-12-31T23:00:00+00:00 2016-01-01T01:00:00+00:00\n+parent+after 1 1 undefined\n"
+	expectFile(t, "trace", trace)
+	invoke(t, "", "parent") // saved require tasks do not even need the original inputs
+	expectFile(t, "trace", trace)
+	invoke(t, "", append(args, "--rerun")...)
+	expectFile(t, "trace", trace+trace)
+}
+
+func TestDependencyErrorsCannotBeIgnored(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "child.dig", "+effect: {sh>: touch wrong}\n")
+	for _, tc := range []struct{ action, want string }{
+		{"require>: missing", "Dependent workflow does not exist"},
+		{"require>: child.dig", "Dependent workflow does not exist"},
+		{"require>: child, project_name: other", "projectName: other"},
+		{"require>: child, project_name: default, project_id: 1", "Both project_id and project_name"},
+		{"require>: child, session_time: 2016-01-01", "session_time"},
+		{"require>: child, params: [bad]", "params"},
+		{"require>: child, params: {command_executor: docker}", "command_executor"},
+		{"require>: child, rerun_on: always", "rerun_on"},
+		{"wait>: 1s, blocking: true, poll_interval: 1s", "poll_interval"},
+		{"wait>: -1s", "duration"},
+	} {
+		write(t, "parent.dig", "+dep: {"+tc.action+", ignore_failure: true}\n+after: {sh>: touch wrong}\n")
+		invoke(t, tc.want, "parent")
+		expectMissing(t, "wrong")
+	}
+	write(t, "parent.dig", "+dep: {require>: child, ignore_failure: true}\n+after: {sh>: touch wrong}\n")
+	invoke(t, "Too many attempts running", "parent", "-Xexecutor.attempt_max_run=1")
+	invoke(t, "positive integer", "parent", "-Xexecutor.attempt_max_run=0")
+	expectMissing(t, "wrong")
+}

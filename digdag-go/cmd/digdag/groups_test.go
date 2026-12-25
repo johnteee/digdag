@@ -1,0 +1,316 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestSelectionUsesDependenciesNotDeclarationRange(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "dag.dig", `+prepare: {sh>: printf P >> trace}
++group:
+  _parallel: true
+  +a: {sh>: printf A >> trace}
+  +unrelated:
+    sh>: echo '${needed}' >> other
+  +b:
+    _after: [+a, +a]
+    +one: {sh>: printf B >> trace}
+    +two: {sh>: printf C >> trace}
+  +c: {_after: [+b], sh>: printf D >> trace}
++join: {sh>: printf J >> trace}
+`)
+	// A cold goal needs its transitive prerequisites, but not the unrelated
+	// sibling's missing input. A subsequent plain run reuses even empty results.
+	invoke(t, "", "-g", "+group+b+two", "dag", "-t", "2016-01-01")
+	expectFile(t, "trace", "PABC")
+	invoke(t, "", "dag")
+	expectFile(t, "trace", "PABC")
+	expectMissing(t, "other")
+	invoke(t, "", "dag", "--start", "+b", "--end", "+c")
+	expectFile(t, "trace", "PABCBC")
+	invoke(t, "", "dag", "--rerun", "-e", "+two")
+	expectFile(t, "trace", "PABCBCPAB")
+	// A parallel start forces independent siblings, not just later tasks.
+	invoke(t, "", "dag", "-s", "+c", "-p", "needed=ready")
+	expectFile(t, "trace", "PABCBCPABDJ")
+	expectFile(t, "other", "ready\n")
+}
+
+func TestPositionalSubtreeAndScopedExports(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `_export:
+  v: root
+  label: ${v + '-job'}
+  obj: {x: root, keep: yes}
++before: {sh>: touch before}
++outer:
+  _export: {v: outer, obj: {x: outer}}
+  +inner:
+    _export: {visible: inner}
+    +show:
+      sh>: echo '${task_name}|${label}|${obj}|${visible}' >> trace
+  +show:
+    _export: {v: leaf}
+    sh>: echo '${label}|${obj.x}|${typeof visible}' >> trace
++after:
+  sh>: echo '${label}|${obj.x}|${typeof visible}' >> trace
+`)
+	invoke(t, "", "job", "+inner", "--goal", "+job+inner+show")
+	expectMissing(t, "before")
+	const first = "+job+outer+inner+show|root-job|{\"x\":\"root\",\"keep\":\"yes\"}|inner\n"
+	expectFile(t, "trace", first)
+	// The full original name is also the key used on the next full run.
+	invoke(t, "", "job")
+	expectFile(t, "before", "")
+	const rest = "leaf-job|outer|undefined\nroot-job|root|undefined\n"
+	expectFile(t, "trace", first+rest)
+	invoke(t, "", "job", "-g", "+inner")
+	expectFile(t, "trace", first+rest+"+job+outer+inner+show|outer-job|{\"x\":\"outer\",\"keep\":\"yes\"}|inner\n")
+}
+
+func TestSelectionErrorsPrecedeEffects(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", "+left: {+same: {sh>: touch wrong}}\n+right: {+same: {sh>: touch wrong}}\n")
+	invoke(t, "[+job+left+same, +job+right+same]", "job", "-g", "+same")
+	invoke(t, "doesn't match", "job", "+left", "--end", "+right")
+	invoke(t, "pattern", "job", "-s", "+left++same")
+	invoke(t, "pattern", "job", "-g", "e")
+	invoke(t, "don't work together", "job", "--start", "+left", "-g", "+right")
+	invoke(t, "don't work together", "job", "--goal", "+left", "-e", "+right")
+	invoke(t, "don't work together", "job", "-a", "-g", "+left")
+	invoke(t, "don't work together", "job", "--all", "-s", "+left")
+	invoke(t, "once", "job", "-g", "+left", "--goal", "+right")
+	invoke(t, "once", "job", "--max-task-threads", "1", "--max-task-threads", "2")
+	expectMissing(t, "wrong")
+	expectMissing(t, ".digdag")
+}
+
+func TestLiteralTaskSelectionAndReplay(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+before: {sh>: printf A >> trace}
++outer:
+  _parallel: true
+  +b^c: {sh>: 'printf "$task_name" >> trace'}
+  +next: {_after: ['+b^c'], sh>: printf B >> trace}
++other:
+  +b^c: {sh>: printf C >> trace}
+`)
+	invoke(t, "[+job+outer+b^c, +job+other+b^c]", "job", "--start", "^c")
+	for _, pattern := range []string{"b^c", "+b^", "+^c"} {
+		invoke(t, "pattern", "job", pattern)
+	}
+	expectMissing(t, ".digdag")
+	expectMissing(t, "trace")
+	invoke(t, "", "job", "+outer+b^c", "--goal", "+job+b^c")
+	invoke(t, "", "job", "--goal", "+next")
+	invoke(t, "", "job") // the excluded +other+b^c has an empty result
+	expectFile(t, "trace", "+job+outer+b^cAB")
+	invoke(t, "", "job", "--start", "+outer+b^c", "--end", "+other+b^c")
+	expectFile(t, "trace", "+job+outer+b^cAB+job+outer+b^cB")
+}
+
+func TestLiteralTaskGeneratedDescendants(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+g:
+  +b^c:
+    if>: ${enabled}
+    _do:
+      +d^e: {sh>: 'echo "$task_name" >> trace'}
+    _check: {sh>: 'echo "$task_name" >> trace'}
+  +end: {sh>: printf Z >> trace}
+`)
+	invoke(t, "", "job", "^c", "-p", "enabled=true")
+	const children = "+job+g+b^c^sub+d^e\n+job+g+b^c^check\n"
+	expectFile(t, "trace", children)
+	// No enabled parameter: both the saved expansion and the child keys
+	// must survive extraction and a subsequent full invocation.
+	invoke(t, "", "job")
+	expectFile(t, "trace", children+"Z")
+	invoke(t, "", "job", "--start", "+end")
+	expectFile(t, "trace", children+"Z"+children+"Z")
+}
+
+func TestParallelBatchesAndNestedScopes(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `_export: {side: outside}
++prepare:
+  _parallel: {limit: 2}
+  +left:
+    _export: {side: left}
+    +work:
+      sh>: |
+        touch left.in
+        i=0; until test -f right.in; do i=$((i+1)); test $i -lt 200 || exit 7; sleep .02; done
+        echo '${task_name} ${side}' >> order
+    +done: {sh>: touch left.done}
+  +right:
+    _export: {side: right}
+    +work:
+      sh>: |
+        touch right.in
+        i=0; until test -f left.done; do i=$((i+1)); test $i -lt 200 || exit 8; sleep .02; done
+        echo '${task_name} ${side}' >> order
+        touch right.done
+  +next:
+    sh>: test -f left.done && test -f right.done && echo $side >> order
+  +sibling: {sh>: touch sibling}
++join: {sh>: test -f sibling && echo joined >> order}
+`)
+	// Each branch must enter before either can finish. A parent must never
+	// occupy a worker, and the CLI cap must override the lower property.
+	invoke(t, "", "job", "--max-task-threads", "2", "-Xagent.max-task-threads=1", "-g", "+next")
+	const expected = "+job+prepare+left+work left\n+job+prepare+right+work right\noutside\n"
+	expectFile(t, "order", expected)
+	expectMissing(t, "sibling")
+	invoke(t, "", "job", "--start", "+sibling")
+	expectFile(t, "order", expected+"outside\njoined\n")
+}
+
+func TestGlobalLimitAcrossBranches(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "work.yml", `sh>: |
+  mkdir busy || exit 9
+  echo "$task_name" >> trace
+  sleep .03
+  rmdir busy
+`)
+	write(t, "job.dig", `_parallel: true
++branch:
+  _parallel: true
+  +a:
+    !include : work.yml
+  +b:
+    !include : work.yml
++c:
+  !include : work.yml
+`)
+	write(t, "one.properties", "agent.max-task-threads=1\n")
+	invoke(t, "", "job", "-c", "one.properties", "-Xagent.max-task-threads=3")
+	invoke(t, "", "job", "--rerun", "-Xagent.max-task-threads=3", "--max-task-threads", "1")
+	trace, err := os.ReadFile("trace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range []string{"+job+branch+a", "+job+branch+b", "+job+c"} {
+		if strings.Count(string(trace), task+"\n") != 2 {
+			t.Fatalf("expected two executions of %s, got %s", task, trace)
+		}
+	}
+}
+
+func TestBackgroundAndEmptyGroups(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+first:
+  sh>: |
+    i=0; until test -f entered; do i=$((i+1)); test $i -lt 200 || exit 7; sleep .02; done
+    touch first
++back:
+  _background: true
+  +child: {sh>: touch entered}
++empty: {}
++join: {sh>: test -f first && test -f entered && printf J >> trace}
+`)
+	invoke(t, "", "job", "--max-task-threads", "2")
+	invoke(t, "", "job")
+	expectFile(t, "trace", "J")
+	write(t, "empty.dig", "+group: {}\n")
+	invoke(t, "", "empty")
+	invoke(t, "", "empty", "--goal", "+group")
+	write(t, "empty.dig", "+group: {+new: {sh>: printf N >> trace}}\n")
+	invoke(t, "", "empty")
+	expectFile(t, "trace", "JN")
+}
+
+func TestParallelFailureAndRecovery(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+group:
+  _parallel: true
+  +fail: {sh>: test -f ready || exit 7}
+  +good:
+    +one: {sh>: printf A >> safe}
+    +two: {sh>: printf B >> safe}
+  +blocked: {_after: [+fail], sh>: printf C >> trace}
+  +independent: {_after: [+good], sh>: printf D >> safe}
++join: {sh>: printf J >> trace}
+`)
+	invoke(t, "+job+group+fail: Command failed with code 7", "job", "--max-task-threads", "1")
+	expectMissing(t, "trace")
+	expectFile(t, "safe", "ABD")
+	write(t, "ready", "")
+	invoke(t, "", "job")
+	expectFile(t, "safe", "ABD")
+	expectFile(t, "trace", "CJ")
+	write(t, "errors.dig", "_parallel: true\n+a: {sh>: exit 7}\n+b: {sh>: exit 8}\n")
+	err := execute([]string{"run", "errors"})
+	if err == nil || !strings.Contains(err.Error(), "+errors+a: Command failed with code 7") || !strings.Contains(err.Error(), "+errors+b: Command failed with code 8") {
+		t.Fatalf("expected both failures, got %v", err)
+	}
+}
+
+func TestLegacyCheckAndNewLiteralSibling(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+outer:
+  +b:
+    sh>: printf P >> trace
+    _check: {sh>: printf C >> trace}
+  +b^check: {sh>: printf U >> trace}
+`)
+	// A saved session from before literal carets were supported. Only
+	// the generated check could have written this success.
+	const path = "state/.digdag-go-v1/job/20160101T000000Z"
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, `start +job+outer+b
+start +job+outer+b^check
+success +job+outer+b^check
+success +job+outer+b
+group +job+outer
+group +job
+`)
+	invoke(t, "", "job", "-o", "state")
+	invoke(t, "", "job", "-o", "state")
+	expectFile(t, "trace", "U")
+}
+
+func TestParallelJournalRecovery(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", "_parallel: true\n+a: {sh>: printf A >> trace}\n+b: {sh>: printf B >> trace}\n")
+	const path = "state/.digdag-go-v1/job/20160101T000000Z"
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const both = "start +job+a\nstart +job+b\n"
+	for _, tc := range []struct{ data, message string }{
+		{"", "invalid session state"},
+		{both + "wait +job+a\n", "invalid sequence"},
+		{both, "+job+a, +job+b: outcome unknown"},
+		{both + "success +job+b\n", "+job+a: outcome unknown"},
+		{both + "start +job+a\n", "invalid sequence"},
+		{both + "empty +job+b\n", "invalid sequence"},
+		{both + "success +job+c\n", "invalid sequence"},
+		{both + "success +job+b", "incomplete"},
+		{"start +job++a\n", "invalid task"},
+		{"start +job+a^other\n", "invalid task"},
+		{"start +job~+a^b~\n", "invalid task"},
+		{"start +job+g~+a~\n", "invalid task"},
+		{"start +job+g~+a^b\n", "invalid task"},
+		{"start +job+g~+a^b~\n", "+job+g+a^b: outcome unknown"},
+		{both + "result +job+b\t{\"store_params\":{\"v\":1}}\n", "+job+a: outcome unknown"},
+		{both + "result +job+b\t{\"store_params\":", "incomplete"},
+		{both + "result +job+b\t{\"store_params\":3}\n", "invalid result"},
+		{both + "result +job+b\t{}\n", "invalid result"},
+		{"result +job+b\t{\"store_params\":{\"v\":1}}\n", "invalid sequence"},
+	} {
+		write(t, path, tc.data)
+		invoke(t, tc.message, "job", "-o", "state", "--rerun")
+		expectMissing(t, "trace")
+		expectFile(t, path, tc.data)
+	}
+	write(t, path, both+"success +job+b\nfailed +job+a\n")
+	invoke(t, "", "job", "-o", "state")
+	expectFile(t, "trace", "A")
+}
