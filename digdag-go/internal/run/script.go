@@ -163,12 +163,16 @@ func (q *scheduler) runScript(ctx context.Context, operator, project, workdir st
 func scriptFailure(operator, output string, cause error) error {
 	var report struct {
 		Error struct {
-			Class, Message string
-			Backtrace      []string
+			Class     string
+			Message   *string
+			Backtrace []string
 		}
 	}
 	data, err := os.ReadFile(output)
-	if operator == "rb" && errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) {
+		if operator == "py" {
+			return fmt.Errorf("%w (runtime)", cause)
+		}
 		// Loading a feature or binding arguments can fail before the rescue.
 		return fmt.Errorf("%w: missing output.json (runtime)", cause)
 	}
@@ -176,15 +180,13 @@ func scriptFailure(operator, output string, cause error) error {
 		return cause
 	}
 	e := report.Error
-	if operator == "py" {
-		if e.Class == "" {
-			return cause
-		}
-		return fmt.Errorf("%w\nError messages from python: %s (%s)\n%s", cause, e.Message, e.Class, strings.Join(e.Backtrace, ""))
-	}
 	var detail strings.Builder
-	if e.Message != "" {
-		detail.WriteString(": " + e.Message)
+	if operator == "py" {
+		detail.WriteString("\nError messages from python")
+	}
+	if e.Message != nil && (operator == "py" || *e.Message != "") {
+		detail.WriteString(": ")
+		detail.WriteString(*e.Message)
 	}
 	if e.Class != "" {
 		detail.WriteString(" (" + e.Class + ")")

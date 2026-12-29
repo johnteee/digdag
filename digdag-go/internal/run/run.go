@@ -158,6 +158,10 @@ func (q *scheduler) execute(ctx context.Context, n *step, settings config.Settin
 			switch {
 			case ctx.Err() != nil:
 				log.Message("WARN", "Task "+task.FullName+" interrupted.")
+			case err != nil && task.Operator == "py":
+				// OperatorManager logs the exception reason. Only the
+				// task error (including _error) gets its runtime suffix.
+				log.Message("ERROR", "Task failed with unexpected error: "+strings.TrimSuffix(err.Error(), " (runtime)"))
 			case err != nil && task.Operator == "rb":
 				log.Message("ERROR", "Task failed with unexpected error: "+err.Error())
 			case err != nil:
