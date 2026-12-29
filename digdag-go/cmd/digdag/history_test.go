@@ -13,6 +13,53 @@ import (
 	"time"
 )
 
+func TestCatalogFormat(t *testing.T) {
+	t.Chdir(project(t))
+	const projectPage = `{"projects":[{"id":"1","name":"demo","revision":"new","archiveType":"db","createdAt":"2020-01-01T00:00:00Z","updatedAt":"2020-01-02T00:00:00Z"}]}`
+	const workflow = `{"id":"2","name":"daily","project":{"id":"1","name":"demo"},"config":{"_export":{"yes":"1","data":[true,1.0,null,1e-8]},"+z":{"echo>":"line\nnext"},"+a":{"echo>":"${yes}"}}}`
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.RequestURI() {
+		case "/api/projects?name=demo":
+			io.WriteString(w, projectPage)
+		case "/api/projects/1/workflows?name=daily&revision=old":
+			fmt.Fprintf(w, `{"workflows":[%s]}`, workflow)
+		case "/api/projects/1/workflows?name=missing":
+			io.WriteString(w, `{"workflows":[]}`)
+		case "/api/projects/1/workflows?name=broken":
+			io.WriteString(w, `{"workflows":[{"id":"3","name":"broken","config":null}]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer s.Close()
+	args := []string{"workflow", "-e", s.URL, "--disable-version-check", "demo"}
+	old := append(args, "daily", "--revision", "old")
+	want := `_export:
+  "yes": "1"
+  data:
+  - true
+  - 1.0
+  - null
+  - 1.0E-8
+"+z":
+  echo>: "line\nnext"
+"+a":
+  echo>: "${yes}"
+
+`
+	if got := localOutput(t, append(old, "--format", "java")...); got != want {
+		t.Fatalf("workflow definition: %q", got)
+	}
+	if got := localOutput(t, old...); !json.Valid([]byte(got)) || got != localOutput(t, append(old, "--format", "json")...) || !strings.Contains(got, `"data":[true,1.0,null,1e-8]`) {
+		t.Fatalf("default JSON changed: %s", got)
+	}
+	for name, reason := range map[string]string{"missing": "workflow not found in the latest revision of project id = 1: missing", "broken": "invalid workflow response"} {
+		if out, err := captureLocal(t, append(args, name, "--format", "java")...); err == nil || !strings.Contains(err.Error(), reason) || out != "" {
+			t.Fatalf("bad definition: %q %v", out, err)
+		}
+	}
+}
+
 func TestHistoryFormat(t *testing.T) {
 	t.Chdir(project(t))
 	const fields = `"sessionId":"1","sessionUuid":"uuid","project":{"name":"demo"},"workflow":{"name":"job"},"sessionTime":"2016-01-01T08:00:00+08:00","params":{"z":1,"a":"<"},"createdAt":"2016-01-02T01:00:00Z"`

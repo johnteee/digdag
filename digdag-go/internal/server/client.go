@@ -175,6 +175,8 @@ func (c client) post(path string, input, out any) error {
 	return c.call(http.MethodPost, path, data, "application/json", out)
 }
 
+var errProjectNotFound = errors.New("project not found")
+
 func (c client) project(name string) (projectInfo, error) {
 	var res struct {
 		Projects []projectInfo `json:"projects"`
@@ -187,7 +189,7 @@ func (c client) project(name string) (projectInfo, error) {
 			return p, nil
 		}
 	}
-	return projectInfo{}, fmt.Errorf("project not found: %s", name)
+	return projectInfo{}, fmt.Errorf("%w: %s", errProjectNotFound, name)
 }
 func (c client) workflow(project id, name, revision string) (id, error) {
 	q := url.Values{"name": {name}}
@@ -600,6 +602,7 @@ func (o Command) Execute(action string, args []string, settings config.Settings)
 		}
 	}
 	path := action
+	var projectID id
 	switch action {
 	case "log":
 		return o.logs(c, args, settings.DisableDirectDownload, os.Stdout)
@@ -650,9 +653,13 @@ func (o Command) Execute(action string, args []string, settings config.Settings)
 		}
 		p, err := c.project(args[0])
 		if err != nil {
+			if action == "workflows" && o.Format == "java" && errors.Is(err, errProjectNotFound) {
+				return fmt.Errorf("Resource not found: %w", err)
+			}
 			return err
 		}
-		path = "projects/" + string(p.ID) + "/" + action
+		projectID = p.ID
+		path = "projects/" + string(projectID) + "/" + action
 		if action == "revisions" && o.Name != "" {
 			q = url.Values{"name": {o.Name}}
 		}
@@ -680,15 +687,51 @@ func (o Command) Execute(action string, args []string, settings config.Settings)
 			if action == "projects" {
 				return fmt.Errorf("Project '%s' does not exist.", q.Get("name"))
 			}
+			if o.Format == "java" {
+				revision := "the latest revision"
+				if o.Revision != "" {
+					revision = "revision = " + o.Revision
+				}
+				return fmt.Errorf("Resource not found: workflow not found in %s of project id = %s: %s", revision, projectID, q.Get("name"))
+			}
 			return fmt.Errorf("workflow not found: %s", q.Get("name"))
 		}
 		var row ref
 		if len(rows) != 1 || json.Unmarshal(rows[0], &row) != nil || row.ID == "" || row.Name != q.Get("name") {
 			return fmt.Errorf("invalid %s lookup response", action)
 		}
+		if o.Format == "java" {
+			if action == "projects" {
+				var p projectInfo
+				if json.Unmarshal(rows[0], &p) != nil {
+					return errors.New("invalid project response")
+				}
+				return printProjects(os.Stdout, []projectInfo{p})
+			}
+			var workflow struct{ Config *config.Object }
+			if json.Unmarshal(rows[0], &workflow) != nil || workflow.Config == nil {
+				return errors.New("invalid workflow response")
+			}
+			text, err := config.WorkflowYAML(workflow.Config)
+			if err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(os.Stdout, text)
+			return err
+		}
 		return json.NewEncoder(os.Stdout).Encode(rows[0])
 	}
 	if o.Format == "java" {
+		switch action {
+		case "projects":
+			var page struct{ Projects []projectInfo }
+			if err := c.get(path, &page); err != nil {
+				return err
+			}
+			return printProjects(os.Stdout, page.Projects)
+		case "workflows":
+			return c.javaWorkflows(os.Stdout, path, args)
+		}
 		return c.javaHistory(os.Stdout, action, path, args)
 	}
 	var result json.RawMessage

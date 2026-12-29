@@ -14,6 +14,10 @@ func TestRemoteCommandBoundaries(t *testing.T) {
 	write(t, filepath.Join(dir, "remote.properties"), database+"database.host=example.invalid\n")
 	for _, tc := range []struct{ args, want string }{
 		{"server", "--memory"},
+		{"project --format PRIVATE_VALUE", "--format expects"},
+		{"workflows --format java --format json", "once"},
+		{"workflow demo job --format", "requires a value"},
+		{"revisions demo --format java", "unsupported"},
 		{"tasks 1 --format PRIVATE_VALUE", "--format expects"},
 		{"attempts --format java --format json", "once"},
 		{"attempt 1 --format", "requires a value"},
