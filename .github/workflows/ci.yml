@@ -100,9 +100,18 @@ jobs:
         ./gradlew --no-daemon cli -PwithoutUi
         sha256sum pkg/digdag-0.10.6-SNAPSHOT.jar digdag-go/build/digdag-go
         python3 -B governance/conformance/mixed.py pkg/digdag-0.10.6-SNAPSHOT.jar digdag-go/build/digdag-go
-    - name: Compare prepared projects and session output
+    - name: Compare prepared projects, CLI output and shutdown behavior
       working-directory: .
       run: python3 -B governance/conformance/prepared.py pkg/digdag-0.10.6-SNAPSHOT.jar digdag-go/build/digdag-go
+    - name: Compare operator results, concurrent submissions and schedule resets
+      working-directory: .
+      run: |
+        jar=pkg/digdag-0.10.6-SNAPSHOT.jar
+        go_bin=digdag-go/build/digdag-go
+        pg_bin="$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)"
+        python3 -B governance/conformance/pg_results.py "$jar" "$go_bin" --pg-bin "$pg_bin"
+        python3 -B governance/conformance/python_errors.py "$jar" "$go_bin"
+        python3 -B governance/conformance/admission.py "$jar" "$go_bin"
     - name: Check persistent restart and interrupted delivery
       working-directory: .
       run: |

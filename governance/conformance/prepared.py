@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 from recovery import finished, serving, tasks, wait_for
 from run import Digdag, FIXTURES, HOST, SESSION, TIMEOUT, Server, expect, outputs
@@ -20,6 +21,7 @@ from run import Digdag, FIXTURES, HOST, SESSION, TIMEOUT, Server, expect, output
 # Only these bytes and the fixed layouts below are executable. Neither the raw
 # inventory, an operator name nor an additional project can select a source.
 SOURCES = {
+    'server_graceful_shutdown/sleep.dig': 'a732281624555719d54e9430bb07de69d3bfc4bb8b06eb844ea5f61377a50b08',
     'call/parent.dig': '112777f00da21e8c76146ab0bd209f41aa79a0c9bd6a14ba6c837b821804492e',
     'call/child.dig': 'e41cd529c1844a0f788d11197a1ee7e90150bf8cabae836e4d76acdbf8b876cf',
     'call/nested1.dig': '9ede48c5f87b5305c69e83cfb3eaf5a64881ab01d08fb084a2a4c848f53ac6f6',
@@ -161,6 +163,151 @@ def publication(server):
             expect('loop failure', '_parallel' in loop['error']['message'], True)
             expect('invalid loop dispatched no iterations', [t['fullName'] for t in rows if '^sub' in t['fullName']], [])
     print('  PASS server call directories, group/schedule publication refusal, valid and invalid loops', flush=True)
+
+
+def shutdown_case(build):
+    root = build.root
+    java = build.command[0] == 'java'
+    storage = ['--database', str(root / 'history')]
+    text = source('server_graceful_shutdown/sleep.dig').replace('${outdir}', str(root))
+    folder = project(root, 'shutdown', {'sleep.dig': text})
+    # A running task row does not prove the command started. Count real starts
+    # and successful touches, including any duplicate dispatch after restart.
+    for command, body in (
+            ('sleep', f'echo start >> {root}/starts\nexec /bin/sleep "$@"'),
+            ('touch', f'/usr/bin/touch "$@" && echo "${{1##*/}}" >> {root}/touches')):
+        path = root / command
+        path.write_text('#!/bin/sh\n' + body + '\n')
+        path.chmod(0o700)
+    build.env['PATH'] = str(root) + ':' + build.env['PATH']
+
+    def lines(name):
+        path = root / name
+        return path.read_text().splitlines() if path.exists() else []
+
+    def effects(expected):
+        expect('command starts', lines('starts'), ['start', 'start'])
+        expect('touch order', lines('touches'), expected)
+        expect('actual files', sorted(p.name for p in root.glob('*.out')), sorted(expected))
+
+    running = ('+sleep+sleep+sleep', '+sleep+sleep+sleep_and_touch')
+    with serving(build, storage) as (server, process, _):
+        push(server, folder)
+        a = start(server, folder, 'sleep')
+        before = wait_for('two commands in flight',
+                          lambda: {t['fullName']: t for t in tasks(server, a)},
+                          lambda rows: rows['+sleep+sleep+start_checker']['state'] == 'success'
+                          and len(lines('starts')) >= 2)
+        expect('in flight', [before[k]['state'] for k in running], ['running', 'running'])
+        expect('downstream', before['+sleep+after_sleep']['state'], 'blocked')
+        effects([])
+        begin = time.monotonic()
+        process.terminate()  # SIGTERM to the server PID only, not its children.
+        reads = 0
+        while process.poll() is None and time.monotonic() - begin < 20:
+            try:
+                row = server.api('attempts/' + a['id'])
+            except (ConnectionError, http.client.RemoteDisconnected):
+                break
+            expect('same attempt during shutdown', row['id'], a['id'])
+            expect('shutdown is not a kill', row['cancelRequested'], False)
+            reads += 1
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        code = process.wait(timeout=10)
+        expect('shutdown exit', code in (0, 143, -15) if java else code == 0, True)
+        effects(['done.out'] if java else [])
+        print(f'  SIGTERM exit={code} seconds={time.monotonic()-begin:.2f} API reads={reads}'
+              f' touches={lines("touches")}', flush=True)
+        if java:
+            expect('API available while draining', reads > 3, True)
+
+    with serving(build, storage) as (server, _, _):
+        result = finished(server, a, success=java)
+        expect('not canceled', result['cancelRequested'], False)
+        rows = {t['fullName']: t for t in tasks(server, a)}
+        expect('stable task IDs', {k: t['id'] for k, t in rows.items()}, {k: t['id'] for k, t in before.items()})
+        expect('completed sibling', rows['+sleep+sleep+start_checker']['state'], 'success')
+        for name in running:
+            expect(name, rows[name]['state'], 'success' if java else 'error')
+            if not java:
+                expect(name + ' outcome', rows[name]['error']['code'], 'OUTCOME_UNKNOWN')
+        expect('downstream after restart', rows['+sleep+after_sleep']['state'], 'success' if java else 'blocked')
+        effects(['done.out', 'after_sleep.out'] if java else [])
+        print(f'  PASS restart status={result["status"]} touches={lines("touches")} no redispatch', flush=True)
+
+
+def catalog_cases(server, clients):
+    java, go = clients
+
+    def query(action, *args, code=0):
+        def read(client, *flags):
+            result = subprocess.run([*client.command, action, '-e', server.endpoint, *args, *flags],
+                                    cwd=client.root, env=client.env, stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=TIMEOUT, text=True)
+            expect(f'{action} {args} exit: {result.stderr}', result.returncode, code)
+            return result.stdout, result.stderr
+
+        text, stderr = read(java)
+        # Exclude Java's launch banner, not errors or usage hints.
+        banner = re.search(r'^.*: Digdag v0\.10\.6-SNAPSHOT\n', stderr, re.M)
+        if not banner:
+            raise ValueError('missing Java version banner: ' + stderr)
+        hint = stderr[banner.end():].replace('`digdag workflows ', '`digdag-go workflows ')
+        expect(f'{action} {args} stdout/stderr', read(go, '--format', 'java'), (text, hint))
+        return text
+
+    expect('empty projects', query('projects'), 'Projects\n')
+    expect('empty workflows', query('workflows'), '\n')
+    root = server.digdag.root
+    for name in ('foo', 'bar'):
+        push(server, project(root, name, {
+            'job.dig': """timezone: UTC
+_export:
+  flag: true
+  num: 1.5
+  arr: ['one', 'true', 2, null]
+  data: {"on": "n", "1a": 12, "foo bar": "s", "hi: test": "s"}
+  body: |
+    first
+    second
++hello:
+  echo>: "two: words"
++loop:
+  for_each>:
+    i: [1, 2]
+  _do:
+    +item:
+      echo>: ${i}
+""",
+            'sub.dig': '+sub: {echo>: hi}\n',
+        }))
+    projects = server.api('projects')['projects']
+    flows = server.api('workflows')['workflows']
+    expect('Java project labels', re.findall('^  name: (.*)$', query('projects'), re.M), ['foo', 'bar'])
+    query('project', 'foo')
+    query('projects', '--name', 'fo')
+    query('projects', '--count', '1', '--last-id', projects[0]['id'])
+    query('projects', 'none', code=1)
+    query('workflows')
+    query('workflows', 'foo')
+    query('workflows', '--name', 'ub')
+    query('workflows', '--order', 'desc', '--count', '1', '--last-id', flows[-1]['id'])
+    query('workflows', '--order', 'desc')
+    query('workflows', '--name', 'absent')
+    query('workflows', 'none', code=1)
+    query('workflows', 'foo', 'none', code=1)
+    text = query('workflow', 'foo', 'job')
+    expect('definition in task order', re.findall(r'^"(\+\w+)":$', text, re.M), ['+hello', '+loop'])
+    for action, page in [('projects', projects), ('workflows', flows)]:
+        expect('default JSON list', json.loads(go.cli(go.root, action, '-e', server.endpoint)), {action: page})
+        args = ['foo'] if action == 'projects' else ['foo', 'job']
+        single = next(row for row in page if row['name'] == args[-1] and
+                      (action == 'projects' or row['project']['name'] == 'foo'))
+        expect('default JSON lookup', json.loads(go.cli(go.root, action, '-e', server.endpoint, *args)), single)
+    print('  PASS catalog text, filters, pages, lookup errors, ordered YAML and default JSON', flush=True)
 
 
 def session_text(server, clients, action, *args):
@@ -315,7 +462,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('jar', type=Path)
     parser.add_argument('native', type=Path)
-    cases = ('local', 'publication', 'sessions', 'runtime', 'sla')
+    cases = ('local', 'publication', 'sessions', 'runtime', 'sla', 'shutdown', 'catalog')
     parser.add_argument('--case', choices=cases, action='append')
     args = parser.parse_args()
     java, go = args.jar.resolve(strict=True), args.native.resolve(strict=True)
@@ -331,6 +478,14 @@ def main():
                 root.mkdir()
                 return Digdag(executable, root)
 
+            if 'shutdown' in selected:
+                shutdown_case(runtime('shutdown'))
+            if 'catalog' in selected:
+                with serving(runtime('catalog'), ['--memory']) as (server, _, _):
+                    clients = (runtime('java-catalog', java), runtime('go-catalog', go))
+                    for client in clients:
+                        client.env['TZ'] = 'Asia/Taipei'
+                    catalog_cases(server, clients)
             if 'local' in selected:
                 local_cases(runtime('local'))
             if selected.intersection(('publication', 'sessions', 'runtime')):

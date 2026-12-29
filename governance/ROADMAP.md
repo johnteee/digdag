@@ -1,6 +1,6 @@
 # Go port roadmap
 
-What the [Go implementation](../digdag-go) does not do yet, as of GO-116. The [behavior contracts](README.md) define what a port must preserve; this page only tracks scope. A listing is not permission to start: follow the [change decisions](README.md#change-decisions).
+What the [Go implementation](../digdag-go) does not do yet, as of GO-121. The [behavior contracts](README.md) define what a port must preserve; this page only tracks scope. A listing is not permission to start: follow the [change decisions](README.md#change-decisions).
 
 - **Backlog:** Java implements it, so its observed behavior is the reference. In scope, not scheduled.
 - **Deferred:** Java has no implementation to follow. The approach below is a **guess**, kept so the idea is not lost. It needs a maintainer decision before any code.
@@ -183,6 +183,8 @@ Distinguish this from a **new deadline**: set `duration: '00:00:01'`, sleep two 
 **Public task proxy (GO-111).** Repeat GO-103 with an independently granted public proxy and public HTTPS origin, routing test sockets only to loopback. Count connections, CONNECT authorities, HTTP requests and downstream effects. Java can send a private target through the proxy and accept a certificate for another proxy name. Go must refuse both. Test a changed DNS answer on retry, saved results after revocation and recovery with pending work.
 
 **Migration checks (GO-112–116).** Run [prepared projects](README.md#prepared-acceptance-projects) separately from the raw directory scan. Check actual outputs, rejection stages and `session`/`sessions --format java`, not just accepted inputs. Use the [mixed matrix](README.md#mixed-clients-and-servers) for real backfills and the [private PostgreSQL process checks](README.md#persistent-restart-and-recovery) for interrupted delivery and single-writer handover. Neither a successful preview nor an accepted submission proves completion.
+
+**Migration boundaries (GO-117–121).** Run the [shutdown and catalog cases](README.md#prepared-acceptance-projects) and [operator and admission checks](README.md#operator-results-and-concurrent-submissions). Go interrupts rather than drains on SIGTERM. Preserve exact stored PostgreSQL integers separately from JavaScript rounding and keep result queries read-only. Compare Python failure content, not JVM stacks. Opt in to Java catalog text; JSON stays the default. Check concurrent ordinary and named starts and both schedule cursors across revision changes.
 
 ## Deferred
 
