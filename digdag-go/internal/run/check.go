@@ -29,6 +29,26 @@ func (opts Options) ProjectDir(params *config.Object) (string, error) {
 	return project, nil
 }
 
+// CheckProject resolves check's optional argument without filtering the project.
+func (opts Options) CheckProject(params *config.Object) (string, error) {
+	project, err := opts.ProjectDir(params)
+	if err != nil {
+		return "", err
+	}
+	if name := opts.Workflow; strings.HasSuffix(name, ".dig") {
+		if filepath.IsAbs(name) {
+			name, err = filepath.Rel(project, name)
+			if err != nil {
+				return "", err
+			}
+		}
+		if !filepath.IsLocal(name) {
+			return "", fmt.Errorf("given path %q is outside of project directory %q", opts.Workflow, project)
+		}
+	}
+	return project, nil
+}
+
 // Check reports the entire project. Java normalizes an optional filename,
 // but doesn't use it to filter or look up a definition.
 func Check(opts Options) error {
@@ -43,20 +63,9 @@ func Check(opts Options) error {
 	if _, err := fmt.Fprintf(os.Stdout, "  System default timezone: %s\n\n", zone); err != nil {
 		return err
 	}
-	project, err := opts.ProjectDir(settings.Params)
+	project, err := opts.CheckProject(settings.Params)
 	if err != nil {
 		return err
-	}
-	if name := opts.Workflow; strings.HasSuffix(name, ".dig") {
-		if filepath.IsAbs(name) {
-			name, err = filepath.Rel(project, name)
-			if err != nil {
-				return err
-			}
-		}
-		if !filepath.IsLocal(name) {
-			return fmt.Errorf("given path %q is outside of project directory %q", opts.Workflow, project)
-		}
 	}
 	flows, err := workflow.InspectProject(project)
 	if err != nil {

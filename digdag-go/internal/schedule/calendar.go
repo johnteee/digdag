@@ -2,35 +2,73 @@
 package schedule
 
 import (
+	"cmp"
 	"errors"
+	"fmt"
+	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/treasure-data/digdag/digdag-go/internal/config"
 )
 
-// Location accepts IANA names and the fixed offsets used in Digdag projects.
+// ZoneId.of: +h, +hh, +hhmm or +hh:mm, each also after UTC, GMT or UT.
+// Etc/GMT+8 is a region, with the opposite sign.
+var offsetID = regexp.MustCompile(`^(UTC|GMT|UT|)([+-])(\d\d?)(?::?([0-5]\d))?$`)
+
+// Location accepts embedded IANA names, Java SystemV names, and the fixed
+// offsets of Java's ZoneId, except those with seconds: a cron minute would
+// start twice, and Java schedules them in GMT. Its String is the Java ID,
+// which tasks see as ${timezone}. Host files such as EST, ROC and posixrules
+// are not consulted. EST5EDT and the other US aliases use Java's federal
+// rules, not the city histories stored under those names in Go's zip.
 func Location(name string) (*time.Location, error) {
-	if name == "" || name == "Local" {
+	switch name {
+	case "", "Local":
 		return nil, errors.New("expected a timezone name")
-	}
-	if name == "Z" {
+	case "Z", "UT":
 		return time.FixedZone(name, 0), nil
 	}
-	if name[0] == '+' || name[0] == '-' {
-		switch len(name) {
-		case 3:
-			name += ":00"
-		case 5:
-			name = name[:3] + ":" + name[3:]
-		}
-		t, err := time.Parse("-07:00", name)
-		_, offset := t.Zone()
-		if err != nil || t.Format("-07:00") != name || offset < -18*3600 || offset > 18*3600 {
+	m := offsetID.FindStringSubmatch(name)
+	if m == nil {
+		if name[0] == '+' || name[0] == '-' {
 			return nil, errors.New("invalid timezone offset")
 		}
-		return time.FixedZone(name, offset), nil
+		return loadRegion(name)
 	}
-	return time.LoadLocation(name)
+	hours, _ := strconv.Atoi(m[3])
+	minutes, _ := strconv.Atoi(m[4])
+	offset := hours*60 + minutes
+	if offset > 18*60 || len(m[3]) == 1 && m[4] != "" {
+		return nil, errors.New("invalid timezone offset")
+	}
+	if offset == 0 {
+		return Location(cmp.Or(m[1], "Z"))
+	}
+	id := fmt.Sprintf("%s%s%02d:%02d", m[1], m[2], hours, minutes)
+	if m[2] == "-" {
+		offset = -offset
+	}
+	return time.FixedZone(id, offset*60), nil
+}
+
+// StoredLocation restores a zone name from an already accepted revision.
+// Current input still uses Location. Names that only older Go binaries
+// accepted keep the host rules those revisions already ran with; they are
+// not remapped to another region.
+func StoredLocation(name string) (*time.Location, error) {
+	loc, err := Location(name)
+	if err == nil {
+		return loc, nil
+	}
+	if name == "" || name == "Local" {
+		return nil, err
+	}
+	host, hostErr := time.LoadLocation(name)
+	if hostErr != nil {
+		return nil, err
+	}
+	return host, nil
 }
 
 // LocalTime resolves a UTC-encoded wall clock like LocalDateTime.atZone:

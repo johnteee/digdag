@@ -1,0 +1,21 @@
+Rule SV 1974 only - Jan 6 2:00 1:00 D
+Rule SV 1974 only - Nov 24 2:00 0 S
+Rule SV 1975 only - Feb 23 2:00 1:00 D
+Rule SV 1975 only - Oct 26 2:00 0 S
+Rule SV 1900 1973 - Apr Sun>=24 2:00 1:00 D
+Rule SV 1976 max - Apr Sun>=24 2:00 1:00 D
+Rule SV 1900 1973 - Oct Sun>=25 2:00 0 S
+Rule SV 1976 max - Oct Sun>=25 2:00 0 S
+Zone SystemV/AST4  -4:00 - AST
+Zone SystemV/AST4ADT -4:00 SV A%sT
+Zone SystemV/CST6  -6:00 - CST
+Zone SystemV/CST6CDT -6:00 SV C%sT
+Zone SystemV/EST5  -5:00 - EST
+Zone SystemV/EST5EDT -5:00 SV E%sT
+Zone SystemV/HST10 -10:00 - HST
+Zone SystemV/MST7  -7:00 - MST
+Zone SystemV/MST7MDT -7:00 SV M%sT
+Zone SystemV/PST8  -8:00 - PST
+Zone SystemV/PST8PDT -8:00 SV P%sT
+Zone SystemV/YST9  -9:00 - YST
+Zone SystemV/YST9YDT -9:00 SV Y%sT

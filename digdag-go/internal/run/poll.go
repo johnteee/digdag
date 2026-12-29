@@ -11,16 +11,20 @@ import (
 // PollState is immutable after publication. Polls are distinct from a
 // failed execution: they never consume the operator's _retry budget.
 type PollState struct {
-	Retry     int       `json:"retry,omitempty"`
-	SessionID int64     `json:"target_session_id,omitempty"`
-	AttemptID int64     `json:"target_attempt_id,omitempty"`
-	Kicked    bool      `json:"require_kicked,omitempty"`
-	Rerun     string    `json:"rerun_on_retry_attempt_name,omitempty"`
-	Finished  *bool     `json:"task_finish_success,omitempty"`
-	WaitStart int64     `json:"wait_start_time_millis,omitempty"`
-	Request   *HTTPPoll `json:"request,omitempty"`
-	QueryID   string    `json:"queryId,omitempty"`
-	Interval  int       `json:"pollInterval,omitempty"`
+	Retry       int       `json:"retry,omitempty"`
+	Transient   int       `json:"transient,omitempty"` // Request retries, separate from polling
+	SessionID   int64     `json:"target_session_id,omitempty"`
+	AttemptID   int64     `json:"target_attempt_id,omitempty"`
+	Kicked      bool      `json:"require_kicked,omitempty"`
+	Rerun       string    `json:"rerun_on_retry_attempt_name,omitempty"`
+	Finished    *bool     `json:"task_finish_success,omitempty"`
+	WaitStart   int64     `json:"wait_start_time_millis,omitempty"`
+	Request     *HTTPPoll `json:"request,omitempty"`
+	JobID       string    `json:"jobId,omitempty"`
+	Job         *BQState  `json:"bqJob,omitempty"` // journal only
+	QueryID     string    `json:"queryId,omitempty"`
+	QueryTarget string    `json:"queryTarget,omitempty"` // journal only
+	Interval    int       `json:"pollInterval,omitempty"`
 }
 
 type HTTPPoll struct {
@@ -51,16 +55,27 @@ func (p PollState) valid(r *record) bool {
 	case "http", "http_call":
 		return p.Request != nil && p.Request.Retry > 0 && p.Request.Retry == prev.httpRetries()+1 &&
 			p == (PollState{Request: p.Request})
+	case "gcs_wait", "s3_wait":
+		if p.WaitStart <= 0 || prev.WaitStart != 0 && p.WaitStart != prev.WaitStart ||
+			p != (PollState{WaitStart: p.WaitStart, Retry: p.Retry, Transient: p.Transient, Interval: p.Interval}) {
+			return false
+		}
+		if p.Transient != 0 {
+			return p.Transient == prev.Transient+1 && p.Retry == prev.Retry && p.Interval >= 1 && p.Interval <= 30
+		}
+		return p.Retry == prev.Retry+1 && p.Interval >= 5 && p.Interval <= 300 && (r.task.Operator == "s3_wait" || p.Interval <= 30)
+	case "bq", "bq_load", "bq_extract":
+		return p.validBQ(prev)
 	case "pg":
-		if !queryIDPattern.MatchString(p.QueryID) || p != (PollState{QueryID: p.QueryID, Interval: p.Interval}) {
+		if !queryIDPattern.MatchString(p.QueryID) || p != (PollState{QueryID: p.QueryID, QueryTarget: p.QueryTarget, Interval: p.Interval}) {
 			return false
 		}
 		if prev.QueryID == "" {
 			return p.Interval == 0
 		}
-		return prev.QueryID == p.QueryID && p.Interval == min(1200, 2*max(1, prev.Interval))
+		return prev.QueryID == p.QueryID && prev.QueryTarget == p.QueryTarget && p.Interval == min(1200, 2*max(1, prev.Interval))
 	case "require":
-		return p.QueryID == "" && p.Interval == 0 && p.Request == nil && p.WaitStart == 0 && p.Retry == prev.Retry+1 && prev.Finished == nil &&
+		return p.Job == nil && p.JobID == "" && p.QueryID == "" && p.QueryTarget == "" && p.Interval == 0 && p.Request == nil && p.WaitStart == 0 && p.Transient == 0 && p.Retry == prev.Retry+1 && prev.Finished == nil &&
 			(!prev.Kicked || p.Kicked) && (prev.Rerun == "" || prev.Rerun == p.Rerun) &&
 			(p.SessionID > 0 && p.AttemptID > 0 || p.SessionID == 0 && p.AttemptID == 0 && p.Rerun != "" && !p.Kicked && p.Finished == nil)
 	}

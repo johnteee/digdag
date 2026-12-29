@@ -14,6 +14,10 @@ func TestRemoteCommandBoundaries(t *testing.T) {
 	write(t, filepath.Join(dir, "remote.properties"), database+"database.host=example.invalid\n")
 	for _, tc := range []struct{ args, want string }{
 		{"server", "--memory"},
+		{"tasks 1 --format PRIVATE_VALUE", "--format expects"},
+		{"attempts --format java --format json", "once"},
+		{"attempt 1 --format", "requires a value"},
+		{"start --format java", "unsupported"},
 		{"scheduler extra", "no positional"},
 		{"sched -m -o existing", "--database"},
 		{"scheduler -o existing -c server.properties", "database.type"},
@@ -40,6 +44,10 @@ func TestRemoteCommandBoundaries(t *testing.T) {
 		{"server -m -Xdatabase.password=PRIVATE_VALUE", "database.password"},
 		{"server -c client.properties", "database.type"},
 		{"server --memory -Xdatabase.type=postgresql", "database.type"},
+		{"server --memory -Xserver.standby=true", "database.type=postgresql"},
+		{"server -o existing -Xserver.standby=true", "database.type=postgresql"},
+		{"scheduler -c server.properties -Xserver.standby=true", "server.standby"},
+		{"server --memory -Xagent.command_executor.type=kubernetes", "agent.command_executor"},
 		{"server --memory --bind 0.0.0.0", "loopback"},
 		{"server --memory --port 65536", "port"},
 		{"server --memory -Xdigdag.secret-encryption-key=PRIVATE_VALUE", "encryption key"},
@@ -65,11 +73,30 @@ func TestRemoteCommandBoundaries(t *testing.T) {
 		{"log 1 -O private", "unsupported"},
 		{"log 1 -Xclient.http.disable_direct_download=PRIVATE_VALUE", "disable_direct_download"},
 		{"server -m -O a --task-log b", "once"},
+		{"server --memory -A", "requires a value"},
+		{"server --memory -A logs -Xserver.access-log.pattern=nope", "access-log.pattern"},
+		{"server --memory -Xserver.http.worker-threads=0", "server.http.worker-threads"},
+		{"scheduler -Xserver.http.worker-threads=-1", "server.http.worker-threads"},
+		{"server --memory -Xserver.http.worker-threads=2147483648", "server.http.worker-threads"},
+		{"server --memory -Xserver.http.worker-threads=PRIVATE_VALUE", "server.http.worker-threads"},
+		{"server --memory -Xserver.http.worker-threads=", "server.http.worker-threads"},
+		{"server --memory -Xserver.http.no-request-timeout=0", "server.http.no-request-timeout"},
+		{"scheduler -Xserver.http.request-parse-timeout=-1", "server.http.request-parse-timeout"},
+		{"server --memory -Xserver.http.io-idle-timeout=2147484", "server.http.io-idle-timeout"},
+		{"server --memory -Xserver.http.no-request-timeout=PRIVATE_VALUE", "server.http.no-request-timeout"},
+		{"server --memory -Xserver.http.request-parse-timeout=1s", "server.http.request-parse-timeout"},
+		{"server --memory -Xserver.http.io-idle-timeout=", "server.http.io-idle-timeout"},
+		{"server --memory -Xserver.admin.port=1", "server.admin.port"},
+		{"server --memory -Xserver.ui.enabled=true", "server.ui.enabled"},
+		{"run -A logs", "unsupported"},
 		{"server -m -Xlog-server.type=PRIVATE_VALUE", "log-server.type"},
 		{"server -m -Xlog-server.type=local -Xlog-server.local.path=", "log-server.local.path"},
 		{"server -m -O logs -Xlog-server.local.split_size=-1", "split_size"},
-		{"server -m -Xlog-server.s3.bucket=PRIVATE_VALUE", "log-server.s3.bucket"},
+		{"server -m -Xlog-server.s3.bucket=PRIVATE_VALUE", "log-server.type=s3"},
+		{"server -m -Xarchive.type=s3 -Xarchive.s3.direct_download=true -Xarchive.s3.endpoint=http://127.0.0.1:1 -Xarchive.s3.bucket=b -Xarchive.s3.credentials.access-key-id=test -Xarchive.s3.credentials.secret-access-key=PRIVATE_VALUE", "archive.s3.direct_download"},
+		{"server -m -Xarchive.type=s3 -Xarchive.s3.endpoint=http://example.invalid -Xarchive.s3.bucket=b -Xarchive.s3.credentials.access-key-id=test -Xarchive.s3.credentials.secret-access-key=PRIVATE_VALUE", "loopback"},
 		{"server -o existing -O existing/logs", "separate"},
+		{"server -o existing -A existing", "separate"},
 		{"server --memory -Xexecutor.attempt_ttl=PRIVATE_VALUE", "executor.attempt_ttl"},
 		{"server --memory -Xexecutor.task_ttl=30ms", "executor.task_ttl"},
 		{"server --memory -Xexecutor.ttl_reaping_interval=0s", "executor.ttl_reaping_interval"},
@@ -86,7 +113,7 @@ func TestRemoteCommandBoundaries(t *testing.T) {
 		{"server --memory -Xnotification.type=mail -Xnotification.mail.relay=PRIVATE_VALUE", "notification.mail.relay"},
 		{"push p --revision a -r b", "once"},
 		{"archive demo", "does not take arguments"},
-		{"archive --copy-outgoing-symlinks", "unsupported"},
+		{"archive --disable-cert-validation", "unsupported"},
 		{"archive -e http://example.invalid", "unsupported"},
 		{"archive -o a --output b", "once"},
 		{"upload file.tar.gz", "ARCHIVE PROJECT"},
@@ -105,6 +132,11 @@ func TestRemoteCommandBoundaries(t *testing.T) {
 		{"reschedule 1 --skip 1 --skip-to now", "choose one"},
 		{"disable", "schedule ID"},
 		{"server --memory -Xapi.max_attempts_page_size=0", "api.max_attempts_page_size"},
+		{"server --memory -Xapi.max_archive_total_size_limit=0", "api.max_archive_total_size_limit"},
+		{"server --memory -Xapi.max_archive_total_size_limit=nope", "api.max_archive_total_size_limit"},
+		{"server --memory -Xagent.enabled=nope", "agent.enabled"},
+		{"server --memory -Xserver.executor.enabled=", "server.executor.enabled"},
+		{"scheduler --project . -Xagent.enabled=nope", "agent.enabled"},
 		{"sched -Xapi.max_sessions_page_size=PRIVATE_VALUE", "api.max_sessions_page_size"},
 		{"server --memory -Xapi.max_attempts_page_size=2147483648", "api.max_attempts_page_size"},
 		{"project first second", "one project"},
@@ -151,4 +183,15 @@ func TestLocalFailureAndServerOnlyOperator(t *testing.T) {
 	write(t, "job.dig", "+first: {sh>: touch wrong}\n+lookup: {s3_wait>: bucket/key}\n")
 	invoke(t, "server project credentials", "job", "--rerun")
 	expectMissing(t, "wrong")
+	write(t, "job.dig", "+first: {sh>: touch wrong}\n+lookup: {gcs_wait>: bucket/key}\n")
+	invoke(t, "gcs_wait> requires server project credentials", "job", "--rerun")
+	expectMissing(t, "wrong")
+	write(t, "job.dig", "+first: {sh>: touch wrong}\n+query: {bq>: {data: 'SELECT 1'}}\n")
+	invoke(t, "bq> requires server project credentials", "job", "--rerun")
+	expectMissing(t, "wrong")
+	for _, op := range []string{"bq_ddl", "bq_load", "bq_extract"} {
+		write(t, "job.dig", "+first: {sh>: touch wrong}\n+unsupported: {"+op+">: input}\n")
+		invoke(t, op+"> requires server project credentials", "job", "--rerun")
+		expectMissing(t, "wrong")
+	}
 }

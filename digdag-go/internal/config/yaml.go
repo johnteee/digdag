@@ -50,6 +50,7 @@ type document struct {
 	stack     []os.FileInfo
 	remaining *int // shared across the entire load, including sibling files
 	expanding bool // this file or an ancestor contains aliases
+	dataOnly  bool // non-workflow templates cannot open includes
 }
 
 func (d document) readDocument(file *os.File, regular bool) (*Object, error) {
@@ -85,6 +86,11 @@ func LoadWorkflowSource(r io.Reader, path string, isJSON bool) (*Object, error) 
 		return nil, errors.New("expected a JSON workflow object")
 	}
 	return body, nil
+}
+
+// LoadYAMLData reads a single mapping without workflow file directives.
+func LoadYAMLData(r io.Reader) (*Object, error) {
+	return document{dataOnly: true}.readYAML(r)
 }
 
 func (d document) readYAML(r io.Reader) (*Object, error) {
@@ -273,6 +279,9 @@ func (d document) mapping(node *yaml.Node) (*Object, error) {
 	for i := 0; i < len(node.Content); i += 2 {
 		key, value := node.Content[i], node.Content[i+1]
 		if key.Tag == "!include" {
+			if d.dataOnly {
+				return nil, errors.New("!include is not allowed in a data file")
+			}
 			if key.Kind != yaml.ScalarNode || key.Value != "" || value.Kind != yaml.ScalarNode || value.Tag != "!!str" {
 				return nil, fmt.Errorf("%s:%d: expected !include : filename", d.path, key.Line)
 			}

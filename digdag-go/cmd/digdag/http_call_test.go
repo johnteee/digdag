@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net/http"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf16"
 )
 
 func TestHTTPCallJSONScopeAndResume(t *testing.T) {
@@ -92,12 +94,31 @@ func TestHTTPCallRejectsBeforeChildEffects(t *testing.T) {
 	const yaml = "application/x-yaml"
 	const json = "application/json"
 	const work = "+work: {sh>: touch wrong}\n"
+	var surrogate strings.Builder
+	if err := binary.Write(&surrogate, binary.BigEndian, append([]rune(work+"# "), 0xdc00)); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name, kind, body, message string
 	}{
 		{"missing", "", work, "Content-Type must be set"},
 		{"plain", "text/plain", work, "Unsupported Content-Type"},
 		{"charset", yaml + "; charset=unknown", work, "unsupported HTTP response charset"},
+		{"invalid-code-page", yaml + "; charset=windows1252", work, "unsupported HTTP response charset"},
+		{"invalid-sjis", yaml + "; charset=shiftjis", work, "unsupported HTTP response charset"},
+		{"invalid-euc", yaml + "; charset=EUC-JP-Open", work, "unsupported HTTP response charset"},
+		// The closing quote is the third byte of a malformed EUC-JP unit.
+		{"euc-json-quote", json + "; charset=EUC-JP", `{"+work":{"sh>":"touch wrong #` + "\x8f\xa1" + `"}}`, "Failed to parse response as JSON"},
+		{"utf32-surrogate", yaml + "; charset=UTF-32", surrogate.String(), "invalid surrogate"},
+		{"kelvin-sign", json + `; profile="charset=KOI8-U;v=1"`, `{"+work":{"sh>":"touch wrong"}}`, "unsupported HTTP response charset"},
+		{"dotted-i", yaml + `; profile="ChArSeT=WİNDOWS-1252;v=1"; charset=UTF-8`, work, "unsupported HTTP response charset"},
+		{"unicode-type", "applİcation/json", `{"+work":{"sh>":"touch wrong"}}`, "Unsupported Content-Type"},
+		{"non-breaking-space", yaml + "\u00a0; charset=UTF-8", work, "Unsupported Content-Type"},
+		{"invalid-mime-parameter", yaml + "; charset=ISO_8859-2:1987", work, "Unsupported Content-Type"},
+		{"empty-charset", json + `; profile="charset= ;v=1"`, `{"+work":{"sh>":"touch wrong"}}`, "unsupported HTTP response charset"},
+		{"empty-first-charset", yaml + `; profile="CHARSET=;v=1"; charset=UTF-8`, work, "unsupported HTTP response charset"},
+		{"final-charset-space", yaml + "; charset= UTF-8", work, "unsupported HTTP response charset"},
+		{"conflicting-charsets", yaml + "; charset=UTF-8 ; charset=US-ASCII", work, "Unsupported Content-Type"},
 		{"not-json", json, work, "Failed to parse response as JSON"},
 		{"array", json, `[]`, "expected a JSON workflow object"},
 		{"duplicate", json, `{"+a":{},"+a":{"sh>":"touch wrong"}}`, "duplicate JSON key"},
@@ -165,6 +186,84 @@ func TestHTTPCallRefusesUnsafeFetch(t *testing.T) {
 	}
 }
 
+func TestHTTPCallCharsetPrecedence(t *testing.T) {
+	t.Chdir(project(t))
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kind := "application/json"
+		if r.URL.Path == "/first" {
+			kind += "; charset=UTF-8"
+		}
+		w.Header().Set("Content-Type", kind+`; profile="charset= ;v=1"`)
+		io.WriteString(w, `{"+work":{"sh>":"echo café >> trace"}}`)
+	}))
+	defer sink.Close()
+	write(t, "job.dig", `_export:
+  http: {content_type_override: application/json}
++override: {http_call>: '${url}'}
++first: {http_call>: '${url}/first', content_type_override: null}
++reset: {http_call>: '${url}', content_type_override: ''}
++after: {sh>: touch after}
+`)
+	invoke(t, "unsupported HTTP response charset", "job", "-p", "url="+sink.URL)
+	expectFile(t, "trace", "café\ncafé\n")
+	expectMissing(t, "after")
+}
+
+func TestHTTPCallASCIICharsetMatching(t *testing.T) {
+	t.Chdir(project(t))
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		kind := "APPLICATION/JSON \t" + `; profile="İK"; ChArSeT=kOi8-U`
+		if r.URL.Path == "/override" {
+			kind = `application/json; profile="charset=KOI8-U;v=1"`
+		}
+		w.Header().Set("Content-Type", kind)
+		io.WriteString(w, "{\"+work\":{\"sh>\":\"echo \xa4 >> trace\"}}")
+	}))
+	defer sink.Close()
+	write(t, "job.dig", `+header: {http_call>: '${url}'}
++override:
+  http_call>: ${url}/override
+  content_type_override: application/json; charset=Latin9
+`)
+	invoke(t, "", "job", "-p", "url="+sink.URL)
+	expectFile(t, "trace", "є\n€\n")
+}
+
+func TestHTTPCallMediaTypeOverride(t *testing.T) {
+	t.Chdir(project(t))
+	var count atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		count.Add(1)
+		w.Header().Set("Content-Type", "application/json ; charset= ISO-8859-1 \t; version=1")
+		io.WriteString(w, "{\"+child\":{\"sh>\":\"echo caf\xe9 >> trace\"}}")
+	}))
+	defer sink.Close()
+
+	for _, override := range []string{"application/json ", " application/x-yaml", "application/json ; charset=utf-8"} {
+		write(t, "bad.dig", fmt.Sprintf(`_export:
+  http: {content_type_override: %q}
++fetch: {http_call>: '${url}', _retry: 1}
++after: {sh>: touch after}
+`, override))
+		invoke(t, "Unsupported Content-Type", "bad", "--rerun", "-p", "url="+sink.URL)
+	}
+	if count.Load() != 6 {
+		t.Fatalf("expected two fetches per rejected override, got %d", count.Load())
+	}
+	expectMissing(t, "trace")
+	expectMissing(t, "after")
+
+	// Empty and null overrides restore the response type and encoding.
+	write(t, "job.dig", `_export:
+  http: {content_type_override: 'application/json '}
++empty: {http_call>: '${url}', content_type_override: ''}
++reset: {http_call>: '${url}', content_type_override: null}
++explicit: {http_call>: '${url}', content_type_override: 'application/json; charset=ISO-8859-1'}
+`)
+	invoke(t, "", "job", "-p", "url="+sink.URL)
+	expectFile(t, "trace", "café\ncafé\ncafé\n")
+}
+
 func TestHTTPCallCharsetBeforeLimit(t *testing.T) {
 	t.Chdir(project(t))
 	const ascii = "+work:\n  sh>: echo café >> trace\n"
@@ -187,6 +286,229 @@ func TestHTTPCallCharsetBeforeLimit(t *testing.T) {
 	expectMissing(t, "trace")
 	invoke(t, "", "job", "-p", "url="+sink.URL)
 	expectFile(t, "trace", "caf\uFFFD\uFFFD\na\uFFFD\uFFFDb\uFFFDc\uFFFDd\n")
+}
+
+func TestHTTPSingleByteResponseLimits(t *testing.T) {
+	t.Chdir(project(t))
+	const definition = "+child:\n  sh>: echo \xa4 >> trace\n"
+	var reads atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/text" {
+			reads.Add(1)
+			w.Header().Set("Content-Type", "text/plain; charset=Windows-1252")
+			io.WriteString(w, "\x93\x80\x94")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
+		io.WriteString(w, definition)
+	}))
+	defer sink.Close()
+	write(t, "job.dig", `+read:
+  http>: ${url}/text
+  store_content: true
++fetch:
+  http_call>: ${url}/workflow
+  content_type_override: application/x-yaml; charset=Latin9
++after:
+  sh>: echo '${http.last_content}' >> trace
+`)
+	limit := "-Xconfig.http_call.max_response_content_size="
+	invoke(t, "Response content too large", "job", "-p", "url="+sink.URL,
+		"-Xconfig.http.max_stored_response_content_size=3", limit+fmt.Sprint(len(definition)-1))
+	expectMissing(t, "trace")
+	invoke(t, "", "job", "-p", "url="+sink.URL, limit+fmt.Sprint(len(definition)))
+	expectFile(t, "trace", "€\n“€”\n")
+	if reads.Load() != 1 {
+		t.Fatal("did not reuse the decoded response")
+	}
+}
+
+func TestHTTPEUCJPResponseLimits(t *testing.T) {
+	t.Chdir(project(t))
+	const prefix = "+child:\n  sh>: echo "
+	const suffix = " >> trace\n"
+	const units = len(prefix) + 2 + len(suffix)
+	var reads atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/text" {
+			reads.Add(1)
+			w.Header().Set("Content-Type", "text/plain; charset=EUC_JP_Solaris")
+			io.WriteString(w, "\x8f\xb0\xa1\x8f\xf4\xfe")
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-yaml; charset=EUC-JP-LINUX")
+		io.WriteString(w, prefix+"\x8f\xb0\xa1\x8e\xc3"+suffix)
+	}))
+	defer sink.Close()
+	write(t, "job.dig", `+read:
+  http>: ${url}/text
+  store_content: true
++fetch:
+  http_call>: ${url}/child
+  content_type_override: application/x-yaml; charset=EUC-JP
++after:
+  sh>: echo '${http.last_content}' >> trace
+`)
+	limit := "-Xconfig.http_call.max_response_content_size="
+	invoke(t, "Response content too large", "job", "-p", "url="+sink.URL,
+		"-Xconfig.http.max_stored_response_content_size=2", limit+fmt.Sprint(units-1))
+	expectMissing(t, "trace")
+	invoke(t, "", "job", "-p", "url="+sink.URL, limit+fmt.Sprint(units))
+	expectFile(t, "trace", "丂ﾃ\n丂黑\n")
+	if reads.Load() != 1 {
+		t.Fatal("did not reuse the decoded response")
+	}
+}
+
+func TestHTTPJapaneseResponseLimits(t *testing.T) {
+	t.Chdir(project(t))
+	// Both pairs end in 5C. They must be decoded before parsing JSON.
+	const definition = `{"+child":{"sh>":"echo ` + "\x95\\\x83\\" + ` >> trace"}}`
+	var reads atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/child" {
+			w.Header().Set("Content-Type", "text/plain; charset=US-ASCII")
+			io.WriteString(w, definition)
+			return
+		}
+		reads.Add(1)
+		w.Header().Set("Content-Type", "text/plain; charset="+r.URL.Path[1:])
+		io.WriteString(w, "\x88\xb1\x81\x60")
+	}))
+	defer sink.Close()
+	write(t, "job.dig", `+windows:
+  http>: ${url}/MS932
+  store_content: true
++first:
+  sh>: echo '${http.last_content}' >> trace
++ibm:
+  http>: ${url}/CP932
+  store_content: true
++fetch:
+  http_call>: ${url}/child
+  content_type_override: application/json; charset=Shift_JIS
++after:
+  sh>: echo '${http.last_content}' >> trace
+`)
+	limit := "-Xconfig.http_call.max_response_content_size="
+	invoke(t, "Response content too large", "job", "-p", "url="+sink.URL,
+		"-Xconfig.http.max_stored_response_content_size=2", limit+fmt.Sprint(len(definition)-3))
+	expectFile(t, "trace", "鯵～\n")
+	invoke(t, "", "job", "-p", "url="+sink.URL, limit+fmt.Sprint(len(definition)-2))
+	expectFile(t, "trace", "鯵～\n表ソ\n鰺〜\n")
+	if reads.Load() != 2 {
+		t.Fatal("did not reuse the decoded responses")
+	}
+}
+
+func TestHTTPBig5ResponseLimits(t *testing.T) {
+	t.Chdir(project(t))
+	// Both Chinese characters have a backslash as their second byte.
+	// Decode before parsing JSON and count characters, not wire bytes.
+	const definition = `{"+child":{"sh>":"echo ` + "\xb3\\\xa5\\" + ` >> trace"}}`
+	var reads atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/text" {
+			reads.Add(1)
+			w.Header().Set("Content-Type", "text/plain; charset=ms950")
+			io.WriteString(w, "\xa3\xe1")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=US-ASCII")
+		io.WriteString(w, definition)
+	}))
+	defer sink.Close()
+	write(t, "job.dig", `+read:
+  http>: ${url}/text
+  store_content: true
++fetch:
+  http_call>: ${url}/workflow
+  content_type_override: application/json; charset=csBig5
++after:
+  sh>: echo '${http.last_content}' >> trace
+`)
+	limit := "-Xconfig.http_call.max_response_content_size="
+	invoke(t, "Response content too large", "job", "-p", "url="+sink.URL,
+		"-Xconfig.http.max_stored_response_content_size=1", limit+fmt.Sprint(len(definition)-3))
+	expectMissing(t, "trace")
+	invoke(t, "", "job", "-p", "url="+sink.URL, limit+fmt.Sprint(len(definition)-2))
+	expectFile(t, "trace", "許功\n€\n")
+	if reads.Load() != 1 {
+		t.Fatal("did not reuse the decoded response")
+	}
+}
+
+func TestHTTPUTF16ResponseLimits(t *testing.T) {
+	t.Chdir(project(t))
+	const definition = "+child:\n  sh>: echo 台\U00010000 >> trace\n"
+	units := utf16.Encode([]rune(definition))
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/text" {
+			w.Header().Set("Content-Type", "text/plain; charset=UTF-16")
+			io.WriteString(w, "\xff\xfea\x00\xf0\x53\x00\xd8\x00\xdc\xe9\x00")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		if err := binary.Write(w, binary.LittleEndian, units); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer sink.Close()
+	write(t, "job.dig", `+read:
+  http>: ${url}/text
+  store_content: true
++fetch:
+  http_call>: ${url}/workflow
+  content_type_override: application/x-yaml; charset=UTF-16LE
++after:
+  sh>: echo '${http.last_content}' >> trace
+`)
+	invoke(t, "5 > 4", "job", "-p", "url="+sink.URL, "-Xconfig.http.max_stored_response_content_size=4")
+	expectMissing(t, "trace")
+	invoke(t, "Response content too large", "job", "-p", "url="+sink.URL, "-Xconfig.http.max_stored_response_content_size=5",
+		fmt.Sprintf("-Xconfig.http_call.max_response_content_size=%d", len(units)-1))
+	expectMissing(t, "trace")
+	invoke(t, "", "job", "-p", "url="+sink.URL, fmt.Sprintf("-Xconfig.http_call.max_response_content_size=%d", len(units)))
+	expectFile(t, "trace", "台\U00010000\na台\U00010000é\n")
+}
+
+func TestHTTPUTF32ResponseLimits(t *testing.T) {
+	t.Chdir(project(t))
+	const definition = `{"+child":{"sh>":"echo 台𐀀 >> trace"}}`
+	limit := len(utf16.Encode([]rune(definition)))
+	var reads atomic.Int32
+	sink := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/text" {
+			reads.Add(1)
+			w.Header().Set("Content-Type", "text/plain; charset=UTF-32")
+			io.WriteString(w, "\xff\xfe\x00\x00a\x00\x00\x00\x00\x00\x01\x00")
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=US-ASCII")
+		if err := binary.Write(w, binary.BigEndian, []rune("\ufeff"+definition)); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer sink.Close()
+	write(t, "job.dig", `+read:
+  http>: ${url}/text
+  store_content: true
++fetch:
+  http_call>: ${url}/workflow
+  content_type_override: application/json; charset=UTF-32BE
++after:
+  sh>: echo '${http.last_content}' >> trace
+`)
+	invoke(t, "3 > 2", "job", "-p", "url="+sink.URL, "-Xconfig.http.max_stored_response_content_size=2")
+	expectMissing(t, "trace")
+	invoke(t, "Response content too large", "job", "-p", "url="+sink.URL, "-Xconfig.http.max_stored_response_content_size=3",
+		fmt.Sprintf("-Xconfig.http_call.max_response_content_size=%d", limit-1))
+	expectMissing(t, "trace")
+	invoke(t, "", "job", "-p", "url="+sink.URL, fmt.Sprintf("-Xconfig.http_call.max_response_content_size=%d", limit))
+	expectFile(t, "trace", "台𐀀\na𐀀\n")
+	if reads.Load() != 2 {
+		t.Fatal("did not reuse the decoded response")
+	}
 }
 
 func TestHTTPCallDefinitionLimit(t *testing.T) {

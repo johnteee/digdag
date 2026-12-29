@@ -27,7 +27,7 @@ type paramServer struct {
 	ready             atomic.Bool
 }
 
-func newParamServer(settings map[string]string) (*paramServer, error) {
+func newParamServer(settings map[string]string, access config.ServiceAccess) (*paramServer, error) {
 	if settings == nil {
 		return nil, nil
 	}
@@ -35,11 +35,29 @@ func newParamServer(settings map[string]string) (*paramServer, error) {
 	case "":
 		return nil, errors.New("param_server.type is required")
 	case "redis":
-		return newRedisParams(settings)
+		return newRedisParams(settings, access.RedisParams)
 	case "postgresql":
 	default:
 		return nil, errors.New("unsupported param_server.type: use postgresql or redis")
 	}
+	conn, pool, err := paramSettings(settings)
+	if err != nil {
+		return nil, err
+	}
+	connector, err := newPGConnector(conn, "param_server", access.PostgresParams)
+	if err != nil {
+		return nil, err
+	}
+	db := sql.OpenDB(connector) // no connection or DDL during preview or replay
+	db.SetMaxOpenConns(pool["maximumPoolSize"])
+	// database/sql retains idle connections on demand; it doesn't prefill.
+	db.SetMaxIdleConns(pool["minimumPoolSize"])
+	db.SetConnMaxIdleTime(time.Duration(pool["idleTimeout"]) * time.Second)
+	return &paramServer{db: db, acquire: time.Duration(pool["connectionTimeout"]) * time.Second,
+		validate: time.Duration(pool["validationTimeout"]) * time.Second}, nil
+}
+
+func paramSettings(settings map[string]string) (map[string]string, map[string]int, error) {
 	pool := map[string]int{"connectionTimeout": 30, "validationTimeout": 5, "idleTimeout": 600, "maximumPoolSize": 32, "minimumPoolSize": 0}
 	conn := make(map[string]string)
 	for k, v := range settings {
@@ -49,32 +67,17 @@ func newParamServer(settings map[string]string) (*paramServer, error) {
 		}
 		n, err := strconv.ParseInt(v, 10, 32)
 		if err != nil || n < 0 || n == 0 && k != "idleTimeout" && k != "minimumPoolSize" {
-			return nil, fmt.Errorf("invalid param_server.%s", k)
+			return nil, nil, fmt.Errorf("invalid param_server.%s", k)
 		}
 		pool[k] = int(n)
 	}
-	limit, idle := pool["maximumPoolSize"], pool["minimumPoolSize"]
 	if _, ok := settings["minimumPoolSize"]; !ok {
-		idle = limit
+		pool["minimumPoolSize"] = pool["maximumPoolSize"]
 	}
-	if idle > limit {
-		return nil, errors.New("param_server.minimumPoolSize exceeds param_server.maximumPoolSize")
+	if pool["minimumPoolSize"] > pool["maximumPoolSize"] {
+		return nil, nil, errors.New("param_server.minimumPoolSize exceeds param_server.maximumPoolSize")
 	}
-	dsn, timeout, err := postgresOptions(conn, "param_server")
-	if err != nil {
-		return nil, err
-	}
-	connector, err := pq.NewConnector(dsn)
-	if err != nil {
-		return nil, errors.New("invalid param_server connection settings")
-	}
-	db := sql.OpenDB(&paramConnector{*connector, timeout}) // no connection or DDL during preview or replay
-	db.SetMaxOpenConns(limit)
-	// database/sql retains idle connections on demand; it doesn't prefill.
-	db.SetMaxIdleConns(idle)
-	db.SetConnMaxIdleTime(time.Duration(pool["idleTimeout"]) * time.Second)
-	return &paramServer{db: db, acquire: time.Duration(pool["connectionTimeout"]) * time.Second,
-		validate: time.Duration(pool["validationTimeout"]) * time.Second}, nil
+	return conn, pool, nil
 }
 
 // lib/pq sets its own deadline for login and cancels a ping by dialing
@@ -82,7 +85,9 @@ func newParamServer(settings map[string]string) (*paramServer, error) {
 // Only during checkout can we safely interrupt the socket this way.
 type paramConnector struct {
 	pq.Connector
-	timeout time.Duration
+	timeout      time.Duration
+	history, tls bool
+	cert         string
 }
 
 // Use a private copy of the connector for each dial. Only the initial
@@ -90,7 +95,7 @@ type paramConnector struct {
 func (c paramConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	var pc paramConn
 	var stop func() bool
-	d := &paramDialer{timeout: c.timeout, login: func(socket net.Conn) {
+	d := &paramDialer{timeout: c.timeout, history: c.history, tls: c.tls, cert: c.cert, login: func(socket net.Conn) {
 		pc.socket = socket
 		stop = context.AfterFunc(ctx, pc.disconnect)
 	}}
@@ -135,13 +140,18 @@ func (c *paramConn) Ping(ctx context.Context) error {
 	return err
 }
 
-// Keep the original TLS server name, but never resolve localhost via DNS.
+// Keep the original TLS identity and pin cancellation to the login peer.
 // lib/pq clears the login deadline after startup. Subsequent socket I/O,
 // including waiting for a COMMIT reply, needs its own inactivity bound.
 type paramDialer struct {
-	net.Dialer
-	timeout time.Duration
-	login   func(net.Conn)
+	timeout      time.Duration
+	history, tls bool
+	cert, peer   string
+	login        func(net.Conn)
+}
+
+func (d *paramDialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialTimeout(network, address, d.timeout)
 }
 
 func (d *paramDialer) DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
@@ -151,14 +161,27 @@ func (d *paramDialer) DialTimeout(network, address string, timeout time.Duration
 }
 
 func (d *paramDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	if port, ok := strings.CutPrefix(address, "localhost:"); ok {
+	if network != "tcp" {
+		return nil, errors.New("PostgreSQL requires TCP")
+	}
+	if d.peer != "" {
+		address = d.peer
+	} else if port, ok := strings.CutPrefix(address, "localhost:"); ok && !d.history {
 		address = "127.0.0.1:" + port
 	}
-	conn, err := d.Dialer.DialContext(ctx, network, address)
+	conn, err := dialService(ctx, address)
 	if err != nil {
 		return nil, err
 	}
+	// A pool may connect long after startup or after certificate rotation.
+	if d.tls {
+		if err := checkPGCertificate(d.cert, "PostgreSQL"); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
 	if d.login != nil {
+		d.peer = conn.RemoteAddr().String()
 		d.login(conn)
 	}
 	return &paramSocket{Conn: conn, timeout: d.timeout}, nil

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"errors"
@@ -123,17 +124,25 @@ func logStem(task string) string {
 // One writer per dispatch. The command uses a single merged pipe; its copy
 // goroutine has finished before the worker logs the exit and closes the file.
 type taskLogger struct {
-	dir            *os.Root
-	stem, label    string
-	split, written int64
-	file           *os.File
-	gz             *gzip.Writer
-	err            error
+	dir                         *os.Root
+	stem, label                 string
+	split, remoteSplit, written int64
+	file                        *os.File
+	gz                          *gzip.Writer
+	err                         error
+	remote                      objectStore
+	prefix                      string
+	name                        string
+	buf                         bytes.Buffer
 }
 
 func (s *server) taskLogger(a *attempt, task string) *taskLogger {
 	l := &taskLogger{stem: logStem(task), split: s.settings.LogSplitSize,
 		label: fmt.Sprintf("[0:%s:%s:%s]%s", a.info.Project.Name, a.info.SessionID, a.info.ID, task)}
+	if s.logStore != nil {
+		l.remote, l.prefix, l.remoteSplit = s.logStore, s.logPrefix(a), 16<<20
+		return l
+	}
 	l.dir, l.err = s.logDirectory(a, true)
 	if l.err == nil {
 		l.err = l.open()
@@ -141,9 +150,44 @@ func (s *server) taskLogger(a *attempt, task string) *taskLogger {
 	return l
 }
 
+func (s *server) logPrefix(a *attempt) string {
+	path := s.logPath
+	if path != "" && !strings.HasSuffix(path, "/") {
+		path += "/"
+	}
+	when, err := time.Parse(stamp, a.info.SessionTime)
+	if err != nil {
+		when = a.when
+	}
+	session := when.Format("20060102T150405-0700")
+	attempt := fmt.Sprintf("0.%s%s@%s", a.info.Project.ID, a.def.Name, session)
+	if a.info.RetryName != nil {
+		// Keep legacy path-safe names. A distinct separator prevents
+		// collisions with a literal retry name that looks encoded.
+		name := *a.info.RetryName
+		if strings.ContainsAny(name, "/\\\x00\r\n") {
+			attempt += "!" + base64URL(name)
+		} else {
+			attempt += "_" + name
+		}
+	}
+	return path + a.info.CreatedAt.UTC().Format("2006-01-02") + "/" + attempt + "/"
+}
+
 func (l *taskLogger) open() error {
 	for at := time.Now(); ; at = at.Add(time.Nanosecond) {
 		name := fmt.Sprintf("%s@%08x%08x%s", l.stem, at.Unix(), at.Nanosecond(), logSuffix)
+		if l.remote != nil {
+			l.name = name
+			l.buf.Reset()
+			l.written = 0
+			if l.gz == nil {
+				l.gz = gzip.NewWriter(&l.buf)
+			} else {
+				l.gz.Reset(&l.buf)
+			}
+			return nil
+		}
 		file, err := l.dir.OpenFile(name, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 		if os.IsExist(err) {
 			continue // a coarse clock must never overwrite an earlier dispatch
@@ -162,6 +206,14 @@ func (l *taskLogger) open() error {
 }
 
 func (l *taskLogger) closeFile() error {
+	if l.remote != nil {
+		err := l.gz.Close()
+		if err == nil {
+			err = l.remote.put(l.prefix+l.name, l.buf.Bytes())
+		}
+		l.gz = nil
+		return err
+	}
 	err := errors.Join(l.gz.Close(), l.file.Close())
 	l.file = nil
 	return err
@@ -172,6 +224,27 @@ func (l *taskLogger) Message(level, text string) {
 }
 
 func (l *taskLogger) Write(p []byte) (int, error) {
+	if l.remote != nil {
+		// BufferedRemoteTaskLogger: create nothing until the first write,
+		// upload right after uncompressed size exceeds the threshold, and
+		// open the next buffer only on the following write.
+		if l.err == nil && l.gz == nil {
+			l.err = l.open()
+		}
+		if l.err == nil {
+			if _, l.err = l.gz.Write(p); l.err == nil {
+				l.written += int64(len(p))
+			}
+		}
+		threshold := l.remoteSplit
+		if threshold <= 0 {
+			threshold = 16 << 20
+		}
+		if l.err == nil && l.written > threshold {
+			l.err = l.closeFile()
+		}
+		return len(p), nil
+	}
 	// As in LocalFileDirectTaskLogger, rotate before the next write, not
 	// in the middle of the chunk that exceeded the uncompressed threshold.
 	if l.err == nil && l.split > 0 && l.written > l.split {
@@ -192,7 +265,7 @@ func (l *taskLogger) Write(p []byte) (int, error) {
 }
 
 func (l *taskLogger) Close() {
-	if l.file != nil {
+	if l.file != nil || l.remote != nil && l.gz != nil {
 		l.err = errors.Join(l.err, l.closeFile())
 	}
 	if l.dir != nil {

@@ -70,6 +70,174 @@ func TestNestedTimezoneDoesNotChangeTheSession(t *testing.T) {
 	}
 }
 
+// An empty timezone is UTC, in a called workflow too.
+func TestEmptyTimezone(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "child.dig", "timezone:\n+show: {sh>: 'echo \"${task_name} ${timezone}\" >> trace'}\n")
+	for _, zone := range []string{"", "null", `""`, `" "`} {
+		write(t, "job.dig", "timezone: "+zone+"\n+show: {sh>: 'echo \"${timezone} ${session_time}\" >> trace'}\n+call: {call>: child}\n")
+		invoke(t, "", "job", "-t", "2016-01-01", "--rerun")
+		expectFile(t, "trace", "UTC 2016-01-01T00:00:00+00:00\n+job+call^sub+show UTC\n")
+		if err := os.Remove("trace"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, zone := range []string{"8", "true", "{a: b}", "Local"} {
+		write(t, "job.dig", "timezone: "+zone+"\n+show: {sh>: touch trace}\n")
+		invoke(t, "expected a timezone name", "job", "-t", "2016-01-01")
+		expectMissing(t, "trace")
+	}
+}
+
+// Region names come from the embedded database, not the host. Java rejects
+// these abbreviations; a Mac currently accepts them from /usr/share/zoneinfo.
+func TestEmbeddedTimezoneNames(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", "timezone: Asia/Taipei\n+show: {sh>: 'echo ${timezone} >> trace'}\n")
+	invoke(t, "", "job", "-t", "2016-01-01", "--rerun")
+	expectFile(t, "trace", "Asia/Taipei\n")
+	for _, zone := range []string{"EST", "MST", "ROC", "posixrules", "asia/tokyo", "Factory"} {
+		write(t, "job.dig", "timezone: "+zone+"\n+show: {sh>: touch trace}\n")
+		invoke(t, "unknown time zone", "job", "-t", "2016-01-01", "--rerun")
+	}
+}
+
+// Nested call> files are not top-level workflows, but a new run still
+// rejects a host abbreviation that GO-40 no longer accepts as input.
+func TestCallRejectsNestedHostTimezone(t *testing.T) {
+	t.Chdir(project(t))
+	if err := os.Mkdir("sub", 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(t, "sub/helper.dig", "timezone: EST\n+show: {sh>: 'echo ran >> trace'}\n")
+	write(t, "job.dig", "+call: {call>: sub/helper}\n")
+	invoke(t, "unknown time zone", "job", "-t", "2016-01-01")
+	expectMissing(t, "trace")
+}
+
+// Java SystemV keeps standard time on the modern US spring-forward date.
+// EST5EDT follows federal US rules, including no DST in 1920.
+func TestSystemVAndUSAliasSessions(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `timezone: SystemV/EST5EDT
++show:
+  sh>: echo '${timezone}|${session_time}|${session_tz_offset}' >> trace
+`)
+	invoke(t, "", "job", "-t", "2016-03-13 02:30:00")
+	invoke(t, "", "job", "-t", "2016-04-24 02:30:00")
+	invoke(t, "", "job", "-t", "2016-10-30 01:30:00")
+	expectFile(t, "trace", "SystemV/EST5EDT|2016-03-13T02:30:00-05:00|-0500\n"+
+		"SystemV/EST5EDT|2016-04-24T03:30:00-04:00|-0400\n"+
+		"SystemV/EST5EDT|2016-10-30T01:30:00-04:00|-0400\n")
+	write(t, "est.dig", `timezone: EST5EDT
++show:
+  sh>: echo '${timezone}|${session_time}|${session_tz_offset}' >> trace
+`)
+	invoke(t, "", "est", "-t", "2016-03-13 02:30:00")
+	invoke(t, "", "est", "-t", "1920-07-01 12:00:00")
+	invoke(t, "", "est", "-t", "1943-07-01 12:00:00")
+	expectFile(t, "trace", "SystemV/EST5EDT|2016-03-13T02:30:00-05:00|-0500\n"+
+		"SystemV/EST5EDT|2016-04-24T03:30:00-04:00|-0400\n"+
+		"SystemV/EST5EDT|2016-10-30T01:30:00-04:00|-0400\n"+
+		"EST5EDT|2016-03-13T03:30:00-04:00|-0400\n"+
+		"EST5EDT|1920-07-01T12:00:00-05:00|-0500\n"+
+		"EST5EDT|1943-07-01T12:00:00-04:00|-0400\n")
+}
+
+// Local resume keys the UTC instant. A GO-40 zip mapping stored 1920-07-01
+// 12:00 EST5EDT as 16:00Z; the current federal rules store 17:00Z. Repeating
+// the same wall clock therefore misses the old file. --session last reopens
+// the saved instant and skips, even though that instant is now 11:00-05:00.
+func TestUSAliasLocalResumeKeysUTCInstant(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `timezone: EST5EDT
++mark:
+  sh>: echo "run ${session_time} ${session_tz_offset}" >> marker
+`)
+	invoke(t, "", "job", "-t", "1920-07-01 12:00:00", "-o", "state")
+	expectFile(t, "marker", "run 1920-07-01T12:00:00-05:00 -0500\n")
+	current := "state/.digdag-go-v1/job/19200701T170000Z"
+	legacy := "state/.digdag-go-v1/job/19200701T160000Z"
+	if _, err := os.Stat(current); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(current, legacy); err != nil {
+		t.Fatal(err)
+	}
+	invoke(t, "", "job", "-t", "1920-07-01 12:00:00", "-o", "state")
+	expectFile(t, "marker", "run 1920-07-01T12:00:00-05:00 -0500\n"+
+		"run 1920-07-01T12:00:00-05:00 -0500\n")
+	if _, err := os.Stat(legacy); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(current); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := project(t)
+	t.Chdir(dir)
+	write(t, "job.dig", `timezone: EST5EDT
++mark:
+  sh>: echo "run ${session_time} ${session_tz_offset}" >> marker
+`)
+	invoke(t, "", "job", "-t", "1920-07-01 12:00:00", "-o", "state")
+	if err := os.Rename("state/.digdag-go-v1/job/19200701T170000Z",
+		"state/.digdag-go-v1/job/19200701T160000Z"); err != nil {
+		t.Fatal(err)
+	}
+	invoke(t, "", "job", "--session", "last", "-o", "state")
+	expectFile(t, "marker", "run 1920-07-01T12:00:00-05:00 -0500\n")
+	if _, err := os.Stat("state/.digdag-go-v1/job/19200701T160000Z"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat("state/.digdag-go-v1/job/19200701T170000Z"); err == nil {
+		t.Fatal("--session last opened a new UTC key")
+	}
+}
+
+// Java registers every static graph but only runs the selected workflow.
+func TestRunChecksOtherTimezones(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", "+t: {sh>: touch done}\n")
+	for _, tc := range []struct{ body, message string }{
+		{"timezone: Not/AZone\n+x: {sh>: 'true'}", "other.dig:1"},
+		{"timezone: EST\n+x: {sh>: 'true'}", "other.dig:1"},
+		{"timezone: ROC\n+x: {sh>: 'true'}", "other.dig:1"},
+		{"_export: 2\n+x: {echo>: ok}", "_export must be a mapping"},
+		{"+invalid: {sh>: echo first, echo>: second}", "more than one operator"},
+		{"+g: {+a: {td>: x, +b: {sh>: x}}}", "can't have subtasks"},
+		{"+g: {+a: {td>: x, _error: {echo>: x, sh>: y}}}", "more than one operator"},
+		{"_error: {echo>: x, sh>: y}\n+x: {td>: x}", "more than one operator"},
+		{"+g: {unknown: true, +x: {td>: x}}", "unsupported group key"},
+		{"+g: {_parallel: true, +a: {_after: [+b], td>: x}, +b: {td>: x}}", "does not exist"},
+		{"+g: {+a: {td>: x, _after: [+b]}}", "requires a parallel parent"},
+		{"_parallel: true\n+x: {td>: x, _background: 1}", "invalid under _parallel"},
+		{"+g: {+a: [{sh>: x}, {echo>: y}]}", "more than one operator"},
+		{"+g: [{+a: {td>: x}}, {+a: {echo>: y}}]", ""},
+		{"+g: {_parallel: {limit: 0}, +a: {td>: x}, +b: {td>: y, _after: [+a]}}", ""},
+		{"+x: {_disable: true, sh>: echo, echo>: ignored}", ""},
+		{"+x: {_type: plugin, td>: x, _export: 2, _retry: bad, _check: {echo>: x, sh>: y}}", ""},
+		{"+x: {loop>: 1, _do: {sh>: x, echo>: y}}", ""},
+		{"timezone:\n+x: {sh>: 'true'}", ""},
+		{"+x: {td>: query.sql, docker: {image: a}, _error: {td_ddl>: null}}", ""},
+		{"_export:\n+g: {sla: {duration: '00:01'}, _secrets: {a: b}, _error: null, +x: {sh>: 'true', _disable: 0}}", ""},
+		{"schedule: {daily>: nope}\nsla: 5\n+x: {sh>: 'true'}", ""},
+	} {
+		write(t, "other.dig", tc.body+"\n")
+		for _, args := range [][]string{{"job", "-d"}, {"job"}} {
+			invoke(t, tc.message, append(args, "-t", "2016-01-01", "--rerun")...)
+		}
+		if tc.message != "" {
+			expectMissing(t, "done")
+			continue
+		}
+		expectFile(t, "done", "")
+		if err := os.Remove("done"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // The behavior contract names this example. Both included files declare a
 // timezone of their own.
 func TestIncludeExample(t *testing.T) {

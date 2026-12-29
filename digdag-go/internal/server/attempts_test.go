@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/treasure-data/digdag/digdag-go/internal/config"
+	"github.com/treasure-data/digdag/digdag-go/internal/run"
 )
 
 type fixture struct {
@@ -19,9 +20,17 @@ type fixture struct {
 	h http.Handler
 }
 
+func runLocalFixture(opts run.Options) error {
+	settings, err := opts.Inputs.Load("run")
+	if err != nil {
+		return err
+	}
+	return Local(opts, settings)
+}
+
 func startFixture(t *testing.T) fixture {
 	t.Helper()
-	s, err := newServer(config.Settings{Params: &config.Object{}, MaxWorkflowTasks: 100, ExtendedSyntax: true, EncryptionKey: "AAAAAAAAAAAAAAAAAAAAAA=="})
+	s, err := newServer(t.Context(), config.Settings{Params: &config.Object{}, MaxWorkflowTasks: 100, ExtendedSyntax: true, EncryptionKey: "AAAAAAAAAAAAAAAAAAAAAA=="})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,6 +86,40 @@ func (f fixture) finished(t *testing.T, a attemptInfo, success bool) {
 	got := decode[attemptInfo](t, f.request("attempts/"+string(a.ID), nil), 200)
 	if !got.Done || got.FinishedAt == nil || got.Success != success || got.SessionUUID != a.SessionUUID {
 		t.Fatalf("unexpected terminal attempt: %+v", got)
+	}
+}
+
+func TestAttemptInstantBinding(t *testing.T) {
+	f := startFixture(t)
+	f.push(t, "demo", "v1", "timezone: Asia/Taipei\n+task: {echo>: test}\n")
+	submit := func(when string) *httptest.ResponseRecorder {
+		return f.request("attempts", []byte(fmt.Sprintf(`{"workflowId":"1","sessionTime":%q,"params":{}}`, when)))
+	}
+	for _, ts := range []string{
+		"10:15", "10:15+08", "10:15:30+08:60", "10:15:30+19:00", "10:15:30-18:00:01",
+		"10:15:30.1234567890Z", "10:15:30,1Z", "10:15:30Z[Not/Here]", "10:15:30Z[GMT+8]",
+		"10:15:30[Asia/Taipei]", "24:00:00Z", "23:59:60Z",
+	} {
+		if w := submit("2024-02-29T" + ts); w.Code != 400 {
+			t.Errorf("accepted invalid sessionTime %s: %d", ts, w.Code)
+		}
+	}
+	if rows := f.attempts(t); len(rows) != 0 {
+		t.Fatalf("invalid submissions created attempts: %+v", rows)
+	}
+	a := decode[attemptInfo](t, submit("2024-02-29T10:15+08:00[America/Los_Angeles]"), 200)
+	if a.SessionTime != "2024-02-29T10:15:00+08:00" {
+		t.Fatalf("zone displaced explicit offset: %+v", a)
+	}
+	f.finished(t, a, true)
+	for _, ts := range []string{
+		" 2024-02-29t02:15z ", "2024-02-29T02:15:00.999999999Z", "2024-02-29T10:16:02+08:01:02",
+		"2024-02-29T20:15:00+18:00", "2024-02-28T08:15:00-18:00", "2024-02-29T02:15:00.Z[UTC+00:00:10]",
+	} {
+		got := decode[attemptInfo](t, submit(ts), 409)
+		if got.ID != a.ID || got.SessionUUID != a.SessionUUID {
+			t.Errorf("%s returned a different attempt: %+v", ts, got)
+		}
 	}
 }
 

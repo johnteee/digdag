@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func createArchive(project, output string) error {
+func createArchive(project, output string, copyOutgoing bool, private []os.FileInfo) error {
 	if output == "" {
 		output = "digdag.archive.tar.gz"
 	}
@@ -22,7 +22,7 @@ func createArchive(project, output string) error {
 		return err
 	}
 	// Finish walking the project before creating any output inside it.
-	data, err := pack(project)
+	data, err := packProject(project, copyOutgoing, private)
 	if err != nil {
 		return err
 	}
@@ -56,18 +56,13 @@ func readArchive(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("upload requires a regular archive file")
 	}
-	if info.Size() > archiveLimit {
-		return nil, errArchiveLimit
-	}
-	data, err := io.ReadAll(io.LimitReader(f, archiveLimit+1))
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return nil, err
 	}
-	if len(data) > archiveLimit {
-		return nil, errArchiveLimit
-	}
 	// Preflight with the same extraction policy even when the receiving
 	// server isn't Go. Send the validated bytes, never a repacked directory.
+	// The server applies api.max_archive_total_size_limit.
 	dir, err := workspace(data)
 	if err != nil {
 		return nil, err
@@ -149,7 +144,7 @@ func extractDownload(src io.Reader, dest string) error {
 	if err != nil {
 		return err
 	}
-	if err := extract(src, stage); err != nil {
+	if err := extract(src, stage, 0); err != nil {
 		return errors.Join(err, os.RemoveAll(stage))
 	}
 	// POSIX directory rename publishes atomically and refuses a file,

@@ -10,10 +10,10 @@ import (
 )
 
 type backfillRequest struct {
-	FromTime    time.Time `json:"fromTime"`
-	AttemptName string    `json:"attemptName"`
-	Count       *int      `json:"count,omitempty"`
-	DryRun      *bool     `json:"dryRun"`
+	FromTime    apiInstant `json:"fromTime"`
+	AttemptName *string    `json:"attemptName"`
+	Count       *int       `json:"count,omitempty"`
+	DryRun      *bool      `json:"dryRun"`
 }
 
 type backfillResult struct {
@@ -28,11 +28,8 @@ func (s *server) backfill(r *http.Request) (any, error) {
 	if err := readJSON(r, &req); err != nil {
 		return nil, err
 	}
-	if req.FromTime.IsZero() || req.DryRun == nil || req.AttemptName == "" || len(req.AttemptName) > 255 {
+	if req.FromTime.Time == nil || req.FromTime.Time.IsZero() || req.DryRun == nil || req.AttemptName == nil {
 		return nil, errors.New("fromTime, dryRun and a valid attemptName are required")
-	}
-	if req.Count != nil && *req.Count < 0 {
-		return nil, errors.New("count must be nonnegative")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -40,10 +37,19 @@ func (s *server) backfill(r *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Java binds the required fields before lookup, then validates the
+	// attempt against the resolved schedule.
+	name := *req.AttemptName
+	if name == "" || len(name) > 255 {
+		return nil, errors.New("fromTime, dryRun and a valid attemptName are required")
+	}
+	if req.Count != nil && *req.Count < 0 {
+		return nil, errors.New("count must be nonnegative")
+	}
 	d := row.def
 	cal := d.flow.Schedule
 	var times []time.Time
-	for slot := cal.First(req.FromTime); slot.Time.Before(row.next.Time) && (req.Count == nil || len(times) < *req.Count); slot = cal.Next(slot.Time) {
+	for slot := cal.First(*req.FromTime.Time); slot.Time.Before(row.next.Time) && (req.Count == nil || len(times) < *req.Count); slot = cal.Next(slot.Time) {
 		if len(times) == maxScheduleSteps {
 			return nil, fmt.Errorf("backfill exceeds %d periods; specify a smaller --count", maxScheduleSteps)
 		}
@@ -55,8 +61,8 @@ func (s *server) backfill(r *http.Request) (any, error) {
 	// Check the entire interval, even on a dry run. A conflict on the last
 	// day must not allow any earlier commands to escape.
 	for _, when := range times {
-		if sess := s.byKey[d.key(when)]; sess != nil && sess.byName[req.AttemptName] != nil {
-			return nil, &apiError{409, fmt.Sprintf("Attempt of project id=%s workflow=%s instant=%s attempt name=%s already exists", d.Project.ID, d.Name, when.UTC().Format(time.RFC3339), req.AttemptName)}
+		if sess := s.byKey[d.key(when)]; sess != nil && sess.byName[name] != nil {
+			return nil, &apiError{409, fmt.Sprintf("Attempt of project id=%s workflow=%s instant=%s attempt name=%s already exists", d.Project.ID, d.Name, when.UTC().Format(time.RFC3339), name)}
 		}
 	}
 	result := backfillResult{row.id, d.Project, d.ref, make([]attemptInfo, len(times))}
@@ -65,7 +71,7 @@ func (s *server) backfill(r *http.Request) (any, error) {
 	}
 	if *req.DryRun {
 		for i, when := range times {
-			result.Attempts[i] = attemptInfo{attemptSummary: attemptSummary{ID: "0", RetryName: &req.AttemptName, Params: &config.Object{}, CreatedAt: now()}, Status: "running", Project: d.Project, Workflow: d.ref, SessionID: "0", SessionUUID: uuid(), SessionTime: when.Format(stamp)}
+			result.Attempts[i] = attemptInfo{attemptSummary: attemptSummary{ID: "0", RetryName: req.AttemptName, Params: &config.Object{}, CreatedAt: now()}, Status: "running", Project: d.Project, Workflow: d.ref, SessionID: "0", SessionUUID: uuid(), SessionTime: when.Format(stamp)}
 		}
 		return result, nil
 	}
@@ -90,7 +96,7 @@ func (s *server) backfill(r *http.Request) (any, error) {
 		batch = make([]reservation, len(times))
 	}
 	for i, when := range times {
-		a := s.reserve(d, when, req.AttemptName, &config.Object{}, executed)
+		a := s.reserve(d, when, name, &config.Object{}, executed)
 		if batch != nil {
 			batch[i].Info = a.info
 		}

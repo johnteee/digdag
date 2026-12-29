@@ -44,16 +44,19 @@ func mailBool(name string, value any) (bool, error) {
 	return false, fmt.Errorf("mail> %s expects true or false", name)
 }
 
-func parseSMTP(values map[string]string) (smtpOptions, error) {
+func parseSMTP(values map[string]string, allowed config.Endpoints) (smtpOptions, error) {
 	o := smtpOptions{host: values["host"], username: values["username"], password: values["password"]}
-	if !loopback(o.host) {
-		return o, errors.New("mail> host must be a numeric loopback address")
-	}
 	port, err := strconv.ParseUint(values["port"], 10, 16)
 	if err != nil || port == 0 {
 		return o, errors.New("mail> requires a valid SMTP port")
 	}
-	o.address = net.JoinHostPort(o.host, strconv.FormatUint(port, 10))
+	portText := strconv.FormatUint(port, 10)
+	remote := !loopback(o.host)
+	if remote && !allowed.Allows(o.host, portText) {
+		return o, errors.New("mail> host must be a numeric loopback address or an explicitly allowed SMTP endpoint")
+	}
+	o.host = strings.ToLower(o.host)
+	o.address = net.JoinHostPort(o.host, portText)
 	if user, ok := values["username"]; ok && (user == "" || strings.ContainsAny(user, "\x00\r\n")) {
 		return o, errors.New("mail> invalid username")
 	}
@@ -71,6 +74,8 @@ func parseSMTP(values map[string]string) (smtpOptions, error) {
 	}
 	if start || o.ssl {
 		o.secure = &tls.Config{ServerName: o.host, MinVersion: tls.VersionTLS12}
+	} else if remote {
+		return o, errors.New("remote SMTP requires STARTTLS or implicit TLS")
 	}
 	return o, nil
 }
@@ -126,7 +131,7 @@ func (s *server) mailSettings(project id, params *config.Object) (smtpOptions, e
 			}
 		}
 	}
-	return parseSMTP(values)
+	return parseSMTP(values, s.settings.Services.Mail)
 }
 
 func (s *server) runMail(ctx context.Context, project id, job run.MailTask) error {
@@ -155,8 +160,9 @@ func (o smtpOptions) send(ctx context.Context, msg *mailMessage, log run.TaskLog
 		}
 	}
 	debug("connecting")
-	dialer := net.Dialer{Timeout: 10 * time.Second}
-	socket, err := dialer.DialContext(ctx, "tcp", o.address)
+	deadline, cancel := context.WithTimeout(ctx, 10*time.Second)
+	socket, err := dialService(deadline, o.address)
+	cancel()
 	if err != nil {
 		return errors.New("mail> SMTP connection failed")
 	}
@@ -182,8 +188,15 @@ func (o smtpOptions) send(ctx context.Context, msg *mailMessage, log run.TaskLog
 	if o.username != "" {
 		debug("authenticating")
 		ok, mechanisms := client.Extension("AUTH")
-		if !ok || !slices.Contains(strings.Fields(mechanisms), "PLAIN") ||
-			client.Auth(smtp.PlainAuth(o.username, o.username, o.password, o.host)) != nil {
+		fields := strings.Fields(mechanisms)
+		var auth smtp.Auth
+		switch {
+		case ok && slices.Contains(fields, "PLAIN"):
+			auth = smtp.PlainAuth(o.username, o.username, o.password, o.host)
+		case ok && slices.Contains(fields, "LOGIN"):
+			auth = &loginAuth{username: o.username, password: o.password, host: o.host}
+		}
+		if auth == nil || client.Auth(auth) != nil {
 			return errors.New("mail> SMTP authentication failed")
 		}
 	}
@@ -217,4 +230,48 @@ func (o smtpOptions) send(ctx context.Context, msg *mailMessage, log run.TaskLog
 	// Don't wait for a QUIT reply to commit a known 250 outcome.
 	client.Text.PrintfLine("QUIT")
 	return nil
+}
+
+// AUTH LOGIN is not in net/smtp. Match PlainAuth: refuse to send the password
+// unless the connection is TLS or the host is loopback.
+type loginAuth struct {
+	username, password, host string
+	step                     int
+}
+
+func (a *loginAuth) Start(server *smtp.ServerInfo) (string, []byte, error) {
+	if !server.TLS && server.Name != "localhost" && server.Name != "127.0.0.1" && server.Name != "::1" {
+		return "", nil, errors.New("unencrypted connection")
+	}
+	if server.Name != a.host {
+		return "", nil, errors.New("wrong host name")
+	}
+	a.step = 0
+	return "LOGIN", nil, nil
+}
+
+func (a *loginAuth) Next(fromServer []byte, more bool) ([]byte, error) {
+	prompt := strings.ToLower(strings.TrimSpace(string(fromServer)))
+	switch a.step {
+	case 0:
+		if !more || prompt != "username:" {
+			return nil, errors.New("unexpected LOGIN challenge")
+		}
+		a.step = 1
+		return []byte(a.username), nil
+	case 1:
+		if !more || prompt != "password:" {
+			return nil, errors.New("unexpected LOGIN challenge")
+		}
+		a.step = 2
+		return []byte(a.password), nil
+	case 2:
+		if more {
+			return nil, errors.New("unexpected LOGIN challenge")
+		}
+		a.step = 3
+		return nil, nil
+	default:
+		return nil, errors.New("unexpected LOGIN challenge")
+	}
 }

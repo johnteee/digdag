@@ -207,6 +207,55 @@ func TestCatalogPageBoundaries(t *testing.T) {
 	f.expectPage(t, "workflows?count=0", "workflows")
 }
 
+func TestNumericRouteBinding(t *testing.T) {
+	f := startFixture(t)
+	f.publishFiles(t, "demo", "v1", "job")
+	f.expectPage(t, "projects/01;v/workflows", "workflows", "1")
+	if d := decode[definition](t, f.request("workflows/+1;v", nil), 200); d.Name != "job" {
+		t.Fatalf("wrong workflow: %+v", d)
+	}
+	for _, path := range []string{
+		"projects/2147483648/sessions", "projects/1%3Bv/workflows", "workflows/1%3Bv",
+		"sessions/1%3Bv;x=2/attempts", "attempts/9223372036854775808/tasks", "logs/1%3Bv/files",
+		"attempts?last_id=", "sessions?page_size=2147483648", "projects/999/sessions?last_id=bad",
+		"sessions/999/attempts?page_size=bad", "projects/999/revisions?last_id=bad",
+		"workflows?order=no&count=x", "workflows?order=no&last_id=x", "projects?name=demo&count=x",
+	} {
+		if w := f.request(path, nil); w.Code != 404 || w.Body.Len() != 0 {
+			t.Errorf("%s: want empty 404, got %d %s", path, w.Code, w.Body)
+		}
+	}
+	for path, want := range map[string]string{
+		"attempts/0009;v":       "session attempt id=9",
+		"sessions/0009":         "session id=9",
+		"logs/2147483648/files": "session attempt id=2147483648",
+		"projects/0009":         "project id=9",
+	} {
+		if got := decode[apiError](t, f.request(path, nil), 404); got.Message != "Resource does not exist: "+want {
+			t.Errorf("%s: wrong lookup: %+v", path, got)
+		}
+	}
+}
+
+func TestProjectWritesRequirePlainID(t *testing.T) {
+	f := startFixture(t)
+	f.publishFiles(t, "demo", "v1", "job")
+	decode[secretInfo](t, f.request("projects/1/secrets/keep", []byte(`{"value":"fixture"}`)), 200)
+	for _, path := range []string{"projects/1;v", "projects/1%3Bv"} {
+		if w := f.request(path+"/secrets/add", []byte(`{"value":"fixture"}`)); w.Code != 404 {
+			t.Fatalf("unexpected secret write: %s: %d", path, w.Code)
+		}
+		for _, target := range []string{path + "/secrets/keep", path} {
+			if w := f.remove(target); w.Code != 404 {
+				t.Fatalf("unexpected deletion: %s: %d", target, w.Code)
+			}
+		}
+	}
+	if keys := f.secretKeys(t, "01;v"); len(keys) != 1 || keys[0] != "keep" {
+		t.Fatalf("changed secret keys: %v", keys)
+	}
+}
+
 func TestHistoryPagesAcrossRetries(t *testing.T) {
 	t.Setenv("DIGDAG_CONFIG", "")
 	in := config.Inputs{ConfigPath: localFile(t, t.TempDir(), "config", "api.max_sessions_page_size=1\napi.max_attempts_page_size=2\n")}
@@ -245,6 +294,12 @@ func TestHistoryPagesAcrossRetries(t *testing.T) {
 		f.expectPage(t, "sessions/1/attempts?last_id=4&page_size=2", "attempts", "3", "1")
 		f.expectPage(t, "sessions/1/attempts?last_id=3", "attempts", "1")
 		f.expectPage(t, "attempts/3/retries", "attempts", "1", "3", "5")
+		f.expectPage(t, "attempts/03;view=old/retries", "attempts", "1", "3", "5")
+		f.expectPage(t, "sessions/+1;view=%2F/attempts?last_id=4", "attempts", "3", "1")
+		f.expectPage(t, "projects/01;view=a/sessions?workflow=job", "sessions", "3", "1")
+		if a := decode[attemptInfo](t, f.request("attempts/01;view=old", nil), 200); a.ID != first.ID || a.SessionUUID != first.SessionUUID {
+			t.Fatalf("wrong original attempt: %+v", a)
+		}
 		f.expectPage(t, "sessions?last_id=0", "sessions")
 		f.expectPage(t, "attempts?page_size=0", "attempts")
 		row := decode[struct {

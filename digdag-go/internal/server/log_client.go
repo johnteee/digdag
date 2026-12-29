@@ -56,7 +56,7 @@ func (o Command) logs(c client, args []string, disableDirect bool, out io.Writer
 				return errors.New("invalid or replaced task log")
 			}
 			// Never follow direct.url, even if a different server provides
-			// one. Credentials stay on the selected loopback endpoint.
+			// one. Credentials stay on the selected API endpoint.
 			err := c.get(path+"/"+url.PathEscape(h.FileName), func(r io.Reader) error {
 				return pos.show(r, out, o.Verbose)
 			})

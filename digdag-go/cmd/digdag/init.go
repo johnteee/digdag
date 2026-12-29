@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/treasure-data/digdag/digdag-go/internal/config"
+	"github.com/treasure-data/digdag/digdag-go/internal/run"
 	"github.com/treasure-data/digdag/digdag-go/internal/workflow"
 )
 
@@ -30,8 +32,9 @@ var exampleHelpers = map[string][]string{
 	"postgresql": {"queries/create_src_table.sql", "queries/insert_data_to_src_table.sql", "queries/summarize_src_table.sql"},
 }
 
-func initProject(args []string) error {
-	var kind, dir, config string
+func initProject(args []string, globalPath string) error {
+	var kind, dir, configPath string
+	var logs logOptions
 	var endOptions bool
 	var count int
 	for len(args) > 0 {
@@ -40,6 +43,12 @@ func initProject(args []string) error {
 		if endOptions || !strings.HasPrefix(arg, "-") {
 			dir = arg
 			count++
+			continue
+		}
+		if isLogFlag(arg) {
+			if err := logs.take(arg, &args); err != nil {
+				return err
+			}
 			continue
 		}
 		switch arg {
@@ -52,7 +61,7 @@ func initProject(args []string) error {
 			// Like Java, parse common config flags without loading settings.
 			dst := &kind
 			if arg == "-c" || arg == "--config" {
-				dst = &config
+				dst = &configPath
 			}
 			if *dst != "" {
 				return fmt.Errorf("can only specify %s once", arg)
@@ -86,6 +95,14 @@ func initProject(args []string) error {
 	if !ok {
 		return errors.New("--type has an invalid value\nUsage: " + initUsage)
 	}
+	if configPath == "" {
+		configPath = globalPath
+	}
+	if err := logs.open(config.Inputs{ConfigPath: configPath}, config.Settings{}); err != nil {
+		return err
+	}
+	defer logs.close()
+	run.Logf(run.LogDebug, "Creating example project")
 	return createExample(dir, kind, helpers)
 }
 

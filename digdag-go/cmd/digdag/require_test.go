@@ -87,6 +87,8 @@ func TestDependencyErrorsCannotBeIgnored(t *testing.T) {
 		{"require>: child, rerun_on: always", "rerun_on"},
 		{"wait>: 1s, blocking: true, poll_interval: 1s", "poll_interval"},
 		{"wait>: -1s", "duration"},
+		{"wait>: 0ſ", "duration"},
+		{"wait>: 9223372037s", "duration"},
 	} {
 		write(t, "parent.dig", "+dep: {"+tc.action+", ignore_failure: true}\n+after: {sh>: touch wrong}\n")
 		invoke(t, tc.want, "parent")

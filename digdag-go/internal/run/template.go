@@ -78,7 +78,11 @@ func (q *scheduler) templateCommand(ctx context.Context, w workspace, all *confi
 	case *config.Object:
 		return cmd.Get("data").(string), nil // validated by Task.action
 	}
-	file, err := w.open(all.Get("_command"), kind)
+	return q.templateFile(ctx, w, all, all.Get("_command"), key, kind, extended)
+}
+
+func (q *scheduler) templateFile(ctx context.Context, w workspace, all *config.Object, name any, key, kind string, extended bool) (string, error) {
+	file, err := w.open(name, kind)
 	if err != nil {
 		return "", err
 	}

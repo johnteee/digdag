@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"net/mail"
+	"net/smtp"
 	"net/textproto"
 	"os"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/treasure-data/digdag/digdag-go/internal/config"
 	"github.com/treasure-data/digdag/digdag-go/internal/run"
 )
 
@@ -40,18 +42,26 @@ type delivery struct {
 // A loopback-only receiver. Record DATA before sending its final reply, so
 // losing the reply and losing the message are distinguishable in tests.
 type mailSink struct {
-	port     string
-	messages chan delivery
-	count    atomic.Int32
+	port       string
+	mechanisms string
+	username   string
+	password   string
+	messages   chan delivery
+	count      atomic.Int32
 }
 
 func receiveMail(t *testing.T, secure *tls.Config, implicit bool, replies ...int) *mailSink {
+	t.Helper()
+	return startMailSink(t, "PLAIN", "", "", secure, implicit, replies...)
+}
+
+func startMailSink(t *testing.T, mechanisms, username, password string, secure *tls.Config, implicit bool, replies ...int) *mailSink {
 	t.Helper()
 	l, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &mailSink{port: strconv.Itoa(l.Addr().(*net.TCPAddr).Port), messages: make(chan delivery, 16)}
+	s := &mailSink{port: strconv.Itoa(l.Addr().(*net.TCPAddr).Port), mechanisms: mechanisms, username: username, password: password, messages: make(chan delivery, 16)}
 	done := make(chan struct{})
 	t.Cleanup(func() { l.Close(); <-done })
 	go func() {
@@ -91,8 +101,10 @@ func (s *mailSink) receive(conn net.Conn, secure *tls.Config, implicit bool, rep
 			c.PrintfLine("250-fixture")
 			if secure != nil && !msg.secure {
 				c.PrintfLine("250 STARTTLS")
+			} else if s.mechanisms == "" {
+				c.PrintfLine("250 ok")
 			} else {
-				c.PrintfLine("250 AUTH PLAIN")
+				c.PrintfLine("250 AUTH %s", s.mechanisms)
 			}
 		case line == "STARTTLS" && secure != nil && !msg.secure:
 			c.PrintfLine("220 ready")
@@ -100,6 +112,25 @@ func (s *mailSink) receive(conn net.Conn, secure *tls.Config, implicit bool, rep
 			msg.secure = true
 		case strings.HasPrefix(line, "AUTH PLAIN "):
 			msg.auth = strings.TrimPrefix(line, "AUTH PLAIN ")
+			c.PrintfLine("235 authenticated")
+		case line == "AUTH LOGIN":
+			c.PrintfLine("334 VXNlcm5hbWU6")
+			user, err := c.ReadLine()
+			if err != nil {
+				return
+			}
+			c.PrintfLine("334 UGFzc3dvcmQ6")
+			pass, err := c.ReadLine()
+			if err != nil {
+				return
+			}
+			decodedUser, userErr := base64.StdEncoding.DecodeString(user)
+			decodedPass, passErr := base64.StdEncoding.DecodeString(pass)
+			if userErr != nil || passErr != nil || string(decodedUser) != s.username || string(decodedPass) != s.password {
+				c.PrintfLine("535 invalid login")
+				return
+			}
+			msg.auth = "LOGIN " + string(decodedUser) + " " + string(decodedPass)
 			c.PrintfLine("235 authenticated")
 		case strings.HasPrefix(line, "MAIL FROM:"):
 			msg.from = strings.TrimPrefix(line, "MAIL FROM:")
@@ -176,7 +207,7 @@ func TestMailLocalTemplatesAndAttachments(t *testing.T) {
 	opts.Inputs.ConfigPath = cfg
 	for _, rerun := range []bool{false, false, true} {
 		opts.Rerun = rerun
-		if err := Local(opts); err != nil {
+		if err := runLocalFixture(opts); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -210,7 +241,7 @@ func TestMailLocalTemplatesAndAttachments(t *testing.T) {
 	opts.Workflow = "report"
 	opts.Inputs.Params = []string{"mail.port=0", "mail.tls=true"}
 	opts.Inputs.Properties = []string{"secrets.mail.port=" + sink.port, "secrets.mail.tls=false", "secrets.mail.username=override"}
-	if err := Local(opts); err != nil {
+	if err := runLocalFixture(opts); err != nil {
 		t.Fatal(err)
 	}
 	msg := sink.next(t, "override", pass)
@@ -373,7 +404,7 @@ func TestMailTLS(t *testing.T) {
 	for _, implicit := range []bool{false, true} {
 		sink := receiveMail(t, cert.TLS, implicit)
 		pass := rand.Text()
-		o, err := parseSMTP(map[string]string{"host": "127.0.0.1", "port": sink.port, "ssl": strconv.FormatBool(implicit), "username": "fixture", "password": pass})
+		o, err := parseSMTP(map[string]string{"host": "127.0.0.1", "port": sink.port, "ssl": strconv.FormatBool(implicit), "username": "fixture", "password": pass}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -389,5 +420,217 @@ func TestMailTLS(t *testing.T) {
 		if !sink.next(t, "fixture", pass).secure || len(sink.messages) != 0 {
 			t.Fatal("SMTP was downgraded or delivered twice")
 		}
+	}
+}
+
+func TestMailAllowedEndpointTLS(t *testing.T) {
+	t.Parallel()
+	cert := httptest.NewTLSServer(nil)
+	defer cert.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(cert.Certificate())
+	for _, implicit := range []bool{false, true} {
+		sink := receiveMail(t, cert.TLS, implicit)
+		smtp, err := parseSMTP(map[string]string{"host": "localhost", "port": sink.port, "ssl": strconv.FormatBool(implicit)}, config.Endpoints{"localhost:" + sink.port})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The test certificate is trusted for 127.0.0.1, but not localhost.
+		// Verification must use the approved name rather than the dialed IP.
+		smtp.secure.RootCAs = roots
+		msg := mailMessage{from: "sender@fixture.invalid", recipients: []string{"reader@fixture.invalid"}, body: "hello", contentType: "text/plain"}
+		if smtp.send(t.Context(), &msg, nil) == nil || sink.count.Load() != 1 || len(sink.messages) != 0 {
+			t.Fatal("SMTP did not reject a trusted certificate for a different name")
+		}
+	}
+}
+
+func TestMailLoginAuth(t *testing.T) {
+	t.Parallel()
+	pass := rand.Text()
+	send := func(sink *mailSink, password string) error {
+		o, err := parseSMTP(map[string]string{"host": "127.0.0.1", "port": sink.port, "tls": "false", "username": "fixture", "password": password}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := mailMessage{from: "sender@fixture.invalid", recipients: []string{"reader@fixture.invalid"}, body: "hello", contentType: "text/plain"}
+		return o.send(t.Context(), &msg, nil)
+	}
+	login := startMailSink(t, "LOGIN", "fixture", pass, nil, false)
+	if err := send(login, pass); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case msg := <-login.messages:
+		if msg.auth != "LOGIN fixture "+pass || bytes.Contains(msg.data, []byte(pass)) {
+			t.Fatal("LOGIN credentials missing or exposed in DATA")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("LOGIN delivery missing")
+	}
+	if err := send(login, pass+"x"); err == nil || login.count.Load() != 2 || len(login.messages) != 0 {
+		t.Fatal("wrong LOGIN password was accepted")
+	}
+	both := startMailSink(t, "PLAIN LOGIN", "", "", nil, false)
+	if err := send(both, pass); err != nil {
+		t.Fatal(err)
+	}
+	both.next(t, "fixture", pass)
+	none := startMailSink(t, "", "", "", nil, false)
+	if err := send(none, pass); err == nil || none.count.Load() != 1 || len(none.messages) != 0 {
+		t.Fatal("mail was sent without an advertised AUTH mechanism")
+	}
+}
+
+func TestMailLoginAuthOrder(t *testing.T) {
+	t.Parallel()
+	pass := rand.Text()
+	user64 := base64.StdEncoding.EncodeToString([]byte("fixture"))
+	pass64 := base64.StdEncoding.EncodeToString([]byte(pass))
+	for _, tc := range []struct {
+		name      string
+		challenge []string
+		wantDATA  bool
+	}{
+		{"password first", []string{"334 UGFzc3dvcmQ6"}, false},
+		{"username twice", []string{"334 VXNlcm5hbWU6", "334 VXNlcm5hbWU6"}, false},
+		{"password twice", []string{"334 VXNlcm5hbWU6", "334 UGFzc3dvcmQ6", "334 UGFzc3dvcmQ6"}, false},
+		{"success before username", []string{"235 ok"}, false},
+		{"success before password", []string{"334 VXNlcm5hbWU6", "235 ok"}, false},
+		{"ordered success", []string{"334 VXNlcm5hbWU6", "334 UGFzc3dvcmQ6", "235 ok"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			var sawPassword, sawDATA atomic.Bool
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				conn, err := l.Accept()
+				if err != nil {
+					return
+				}
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(5 * time.Second))
+				c := textproto.NewConn(conn)
+				c.PrintfLine("220 fixture")
+				for {
+					line, err := c.ReadLine()
+					if err != nil {
+						return
+					}
+					switch {
+					case strings.HasPrefix(line, "EHLO "):
+						c.PrintfLine("250-fixture")
+						c.PrintfLine("250 AUTH LOGIN")
+					case line == "AUTH LOGIN":
+						for _, reply := range tc.challenge {
+							c.PrintfLine("%s", reply)
+							if strings.HasPrefix(reply, "235") {
+								break
+							}
+							got, err := c.ReadLine()
+							if err != nil {
+								return
+							}
+							if got == pass64 {
+								sawPassword.Store(true)
+							}
+							if got == "*" {
+								c.PrintfLine("501 aborted")
+								break
+							}
+							if got != user64 && got != pass64 {
+								return
+							}
+						}
+					case strings.HasPrefix(line, "MAIL FROM:"):
+						c.PrintfLine("250 ok")
+					case strings.HasPrefix(line, "RCPT TO:"):
+						c.PrintfLine("250 ok")
+					case line == "DATA":
+						sawDATA.Store(true)
+						c.PrintfLine("354 ready")
+						if _, err := c.ReadDotLines(); err != nil {
+							return
+						}
+						c.PrintfLine("250 ok")
+					case line == "QUIT" || line == "*":
+						c.PrintfLine("221 bye")
+						return
+					default:
+						c.PrintfLine("500 unsupported")
+					}
+				}
+			}()
+			o, err := parseSMTP(map[string]string{"host": "127.0.0.1", "port": strconv.Itoa(l.Addr().(*net.TCPAddr).Port), "tls": "false", "username": "fixture", "password": pass}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := mailMessage{from: "sender@fixture.invalid", recipients: []string{"reader@fixture.invalid"}, body: "hello", contentType: "text/plain"}
+			started := time.Now()
+			err = o.send(t.Context(), &msg, nil)
+			elapsed := time.Since(started)
+			l.Close()
+			<-done
+			if tc.wantDATA {
+				if err != nil || !sawDATA.Load() || !sawPassword.Load() {
+					t.Fatalf("ordered LOGIN failed: %v data=%v password=%v", err, sawDATA.Load(), sawPassword.Load())
+				}
+				return
+			}
+			if err == nil || sawDATA.Load() || elapsed > 2*time.Second {
+				t.Fatal("LOGIN accepted a reordered, repeated or premature challenge")
+			}
+			if sawPassword.Load() && tc.name != "password twice" && tc.name != "ordered success" {
+				t.Fatal("LOGIN sent the password before an ordered password challenge")
+			}
+		})
+	}
+}
+
+func TestLoginAuthState(t *testing.T) {
+	t.Parallel()
+	start := func() *loginAuth {
+		a := &loginAuth{username: "fixture", password: "secret", host: "127.0.0.1"}
+		if _, _, err := a.Start(&smtp.ServerInfo{Name: "127.0.0.1"}); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	if _, err := start().Next([]byte("Password:"), true); err == nil {
+		t.Fatal("password challenge accepted first")
+	}
+	if _, err := start().Next([]byte("235 ok"), false); err == nil {
+		t.Fatal("success accepted before username")
+	}
+	a := start()
+	if got, err := a.Next([]byte("Username:"), true); err != nil || string(got) != "fixture" {
+		t.Fatal("username challenge rejected")
+	}
+	if _, err := a.Next([]byte("Username:"), true); err == nil {
+		t.Fatal("repeated username challenge accepted")
+	}
+	a = start()
+	a.Next([]byte("Username:"), true)
+	if _, err := a.Next([]byte("235 ok"), false); err == nil {
+		t.Fatal("success accepted before password")
+	}
+	a = start()
+	a.Next([]byte("Username:"), true)
+	if got, err := a.Next([]byte("Password:"), true); err != nil || string(got) != "secret" {
+		t.Fatal("password challenge rejected")
+	}
+	if _, err := a.Next([]byte("Password:"), true); err == nil {
+		t.Fatal("repeated password challenge accepted")
+	}
+	a = start()
+	a.Next([]byte("Username:"), true)
+	a.Next([]byte("Password:"), true)
+	if got, err := a.Next([]byte("ok"), false); err != nil || got != nil {
+		t.Fatal("ordered LOGIN success rejected")
 	}
 }

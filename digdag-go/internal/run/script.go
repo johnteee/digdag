@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -49,7 +48,7 @@ func interpreterArgs(params *config.Object, name string) ([]string, error) {
 	return argv, nil
 }
 
-func (q *scheduler) runScript(ctx context.Context, operator, project string, params *config.Object, secrets taskSecrets, log TaskLog) (taskResult, error) {
+func (q *scheduler) runScript(ctx context.Context, operator, project, workdir string, params *config.Object, secrets taskSecrets, log TaskLog) (taskResult, error) {
 	name, label, script := "python", "Python command", pythonRunner
 	if operator == "rb" {
 		name, label, script = "ruby", "Ruby command", rubyRunner
@@ -65,7 +64,7 @@ func (q *scheduler) runScript(ctx context.Context, operator, project string, par
 			}
 		}
 		// -r loads the feature before runner.rb can set its own load path.
-		argv = append(argv, "-I", project)
+		argv = append(argv, "-I", workdir)
 		if v := params.Get("require"); v != nil {
 			feature, ok := v.(string)
 			if !ok {
@@ -87,7 +86,7 @@ func (q *scheduler) runScript(ctx context.Context, operator, project string, par
 	}
 	// Keep paths relative to the task's working directory, with private
 	// input and output files for each invocation, including parallel retries.
-	dir, err := os.MkdirTemp(project, ".digdag-"+operator+"-")
+	dir, err := os.MkdirTemp(workdir, ".digdag-"+operator+"-")
 	if err != nil {
 		return taskResult{}, err
 	}
@@ -129,10 +128,12 @@ func (q *scheduler) runScript(ctx context.Context, operator, project string, par
 	if err := os.WriteFile(filepath.Join(dir, "input.json"), data, 0600); err != nil {
 		return taskResult{}, err
 	}
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Dir = project
-	cmd.Env = append(taskEnv(cmd), env...)
 	output := filepath.Join(dir, "output.json")
+	cmd, release, err := q.command(ctx, project, workdir, params, argv, env)
+	if err != nil {
+		return taskResult{}, err
+	}
+	defer release()
 	if err := q.runCommand(cmd, label, log); err != nil {
 		if ctx.Err() != nil {
 			return taskResult{}, ctx.Err()

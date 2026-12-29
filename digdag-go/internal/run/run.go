@@ -46,9 +46,10 @@ type Host struct {
 	Project   string
 	Slots     chan struct{}
 	Workspace func() (string, error)
-	Metadata  func(context.Context, *config.Object) (*config.Object, error)
+	Metadata  func(context.Context, string, *config.Object, PollState) (*config.Object, *Poll, error)
 	Param     func(context.Context, *workflow.Task, *config.Object) (*config.Object, error)
 	PG        func(context.Context, PGTask) (*config.Object, *Poll, error)
+	BQ        func(context.Context, BQTask) (*config.Object, *Poll, error)
 	Mail      func(context.Context, MailTask) error
 	Notify    func(context.Context, string, string) error
 	Log       func(task string) TaskLog
@@ -57,6 +58,9 @@ type Host struct {
 	// Secret reads the project's or local store for each reference. The
 	// value is used only for the process being started, never as a parameter.
 	Secret func(key string) (string, bool, error)
+	// StoredZones restores call> timezone names from a revision an earlier
+	// binary already accepted. Fresh archives leave this false.
+	StoredZones bool
 }
 
 func Execute(opts Options, settings config.Settings, local func(context.Context, string, workflow.Workflow, time.Time, *config.Settings) (Host, func())) error {
@@ -86,7 +90,7 @@ func Execute(opts Options, settings config.Settings, local func(context.Context,
 		if !opts.NoSave {
 			message += " Saved successes can skip tasks on later runs; use --no-save or a separate -o DIR."
 		}
-		fmt.Fprintln(os.Stderr, message)
+		Logf(LogInfo, "%s", message)
 	}
 	s, err := opts.openSession(project, w)
 	if err != nil {
@@ -95,15 +99,15 @@ func Execute(opts Options, settings config.Settings, local func(context.Context,
 	if s.file != nil {
 		defer s.file.Close()
 	} else if !settings.DryRun {
-		fmt.Fprintln(os.Stderr, "--no-save: previous task outcomes are not checked and this run cannot be resumed.")
+		Logf(LogWarn, "--no-save: previous task outcomes are not checked and this run cannot be resumed.")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	host, drain := local(ctx, project, w, s.time, &settings)
 	defer drain()
-	fmt.Fprintln(os.Stderr, "session_time:", s.time.Format(timestamp))
-	q := scheduler{host: host, session: s, ready: []*step{{task: w.Root, params: settings.Params}}, remaining: remaining}
+	Logf(LogInfo, "session_time: %s", s.time.Format(timestamp))
+	q := scheduler{host: host, session: s, revision: settings.Revision, ready: []*step{{task: w.Root, params: settings.Params}}, remaining: remaining}
 	runAt := time.Now().In(w.Location)
 	deadline := w.SLA.Deadline(runAt)
 	if settings.DryRun && deadline != nil {
@@ -133,6 +137,16 @@ func (q *scheduler) execute(ctx context.Context, n *step, settings config.Settin
 		return taskResult{}, ctx.Err()
 	}
 	if a := q.attempt; a != nil {
+		if settings.DisableLocalAgent {
+			// Snapshot reports a queued task as running, matching Java
+			// after the executor loop takes it. The operator never starts,
+			// so recovery can still run the task later.
+			if err := a.transition(task, TaskEvent{State: "queued"}, nil); err != nil {
+				return taskResult{}, err
+			}
+			<-ctx.Done()
+			return taskResult{}, ctx.Err()
+		}
 		if err := a.transition(task, TaskEvent{State: "running"}, nil); err != nil {
 			return taskResult{}, err
 		}
@@ -154,7 +168,21 @@ func (q *scheduler) execute(ctx context.Context, n *step, settings config.Settin
 			log.Close()
 		}()
 	}
-	params := config.Merge(settings.Params, task.Export)
+	// Acknowledged jobs need only their recorded identity. Don't render
+	// templates again or let a changed workspace turn a poll into a retry.
+	if job := n.poll.Job; job != nil && job.Submitted && !job.Failed {
+		return q.runBQ(ctx, n, nil, "")
+	}
+	// Hooks are definitions consumed by the scheduler, never expressions
+	// or operator parameters. An exported retry, in contrast, is evaluated.
+	params := config.Merge(settings.Params, task.Export).Without("_check").Without("_error")
+	switch task.Operator {
+	case "if", "loop", "for_each", "for_range":
+		// Do not let parameter data add controls to a generated branch.
+		if params.Has("_do") || params.Has("_else_do") {
+			return taskResult{}, errors.New("_do and _else_do must be declared on the task")
+		}
+	}
 	setRuntimeParams(params, q.session.time, task.FullName)
 	input := config.Merge(params, task.Local)
 	e := evaluation{Input: input, Params: params, Extended: settings.ExtendedSyntax, DryRun: settings.DryRun}
@@ -165,14 +193,21 @@ func (q *scheduler) execute(ctx context.Context, n *step, settings config.Settin
 	if err != nil {
 		return taskResult{}, err
 	}
+	if err := task.CheckExecutor(all); err != nil {
+		return taskResult{}, err
+	}
 	if !task.Local.Has("_type") {
 		all.Set("_type", task.Operator)
 		if command := all.Get(task.Operator + ">"); command != nil || !settings.DryRun {
 			all.Set("_command", command)
 		}
 	}
-	if task.Operator == "pg" || task.Operator == "mail" {
-		defaults, err := all.Nested(task.Operator)
+	namespace := task.Operator
+	if bqJobOperator(namespace) || namespace == "bq_ddl" {
+		namespace = "bq"
+	}
+	if namespace == "pg" || namespace == "mail" || namespace == "bq" {
+		defaults, err := all.Nested(namespace)
 		if err != nil {
 			return taskResult{}, err
 		}
@@ -228,7 +263,7 @@ func (q *scheduler) execute(ctx context.Context, n *step, settings config.Settin
 		return taskResult{}, nil
 	}
 	var retry workflow.Retry
-	if task.RetrySpec != nil {
+	if all.Has("_retry") {
 		retry, err = workflow.ParseRetry(all.Get("_retry"))
 		if err != nil {
 			return taskResult{}, err
@@ -243,7 +278,7 @@ func (q *scheduler) execute(ctx context.Context, n *step, settings config.Settin
 	// generated tree instead use the owner's group policy in the scheduler.
 	if err != nil && err != context.Canceled && retry.Limit > 0 && !errors.Is(err, ErrUnknown) {
 		switch task.Operator {
-		case "sh", "py", "rb", "call", "require", "http", "http_call", "param_set", "param_get", "pg", "mail":
+		case "sh", "py", "rb", "call", "require", "http", "http_call", "param_set", "param_get", "pg", "mail", "embulk", "bq", "bq_load", "bq_extract", "bq_ddl":
 			err = retryable{err, retry}
 		}
 	}
@@ -257,6 +292,9 @@ type retryable struct {
 
 func (q *scheduler) operate(ctx context.Context, n *step, all *config.Object, settings *config.Settings, secrets taskSecrets, log TaskLog) (taskResult, error) {
 	operator := n.task.Operator
+	if job := n.poll.Job; job != nil && job.Failed {
+		return taskResult{}, errors.New("BigQuery job failed")
+	}
 	switch operator {
 	case "param_set", "param_get":
 		if q.host.Param == nil {
@@ -265,7 +303,7 @@ func (q *scheduler) operate(ctx context.Context, n *step, all *config.Object, se
 		store, err := q.host.Param(ctx, n.task, all)
 		return taskResult{store: store}, err
 	case "http", "http_call":
-		return q.runHTTP(ctx, n, all, settings.HTTP, log)
+		return q.runHTTP(ctx, n, all, settings.HTTP, secrets.mounts, log)
 	case "require":
 		if done := n.poll.Finished; done != nil {
 			if !*done {
@@ -300,9 +338,24 @@ func (q *scheduler) operate(ctx context.Context, n *step, all *config.Object, se
 		return taskResult{}, err
 	case "fail":
 		return taskResult{}, errors.New(fmt.Sprint(all.Get("_command")))
-	case "s3_wait":
-		store, err := q.host.Metadata(ctx, all)
-		return taskResult{store: store, reset: []string{"s3", "last_object"}}, err
+	case "s3_wait", "gcs_wait":
+		store, poll, err := q.host.Metadata(ctx, operator, all, n.poll)
+		if err != nil {
+			return taskResult{}, err
+		}
+		if poll != nil && q.attempt != nil {
+			if err := q.attempt.SavePoll(n.task, poll, q.attempt.save); err != nil {
+				return taskResult{}, err
+			}
+		}
+		if poll != nil {
+			return taskResult{poll: poll}, nil
+		}
+		namespace := "s3"
+		if operator == "gcs_wait" {
+			namespace = "gcs_wait"
+		}
+		return taskResult{store: store, reset: []string{namespace, "last_object"}}, nil
 	case "if":
 		body, err := workflow.Conditional(all)
 		return taskResult{subtasks: body}, err
@@ -315,7 +368,9 @@ func (q *scheduler) operate(ctx context.Context, n *step, all *config.Object, se
 	case "for_range":
 		body, err := workflow.ForRange(all, settings.MaxWorkflowTasks)
 		return taskResult{subtasks: body}, err
-	case "sh", "py", "rb", "call", "pg", "mail":
+	case "bq_ddl", "bq_extract":
+		return q.runBQ(ctx, n, all, "")
+	case "sh", "py", "rb", "call", "pg", "mail", "embulk", "bq", "bq_load":
 		project := q.host.Project
 		if project == "" {
 			var err error
@@ -330,8 +385,29 @@ func (q *scheduler) operate(ctx context.Context, n *step, all *config.Object, se
 			return taskResult{}, err
 		}
 		files := workspace{project, dir, operator}
-		if operator == "pg" {
-			return q.runPG(ctx, n, all, files, settings.ExtendedSyntax, log)
+		if operator == "bq_load" {
+			if name, ok := all.Get("schema").(string); ok {
+				if err := q.loadBQSchema(ctx, files, all, name, settings.ExtendedSyntax); err != nil {
+					return taskResult{}, err
+				}
+			}
+			return q.runBQ(ctx, n, all, "")
+		}
+		if operator == "pg" || operator == "bq" {
+			query, err := q.templateCommand(ctx, files, all, "query", "SQL", settings.ExtendedSyntax)
+			if err != nil {
+				return taskResult{}, err
+			}
+			if strings.TrimSpace(query) == "" {
+				return taskResult{}, fmt.Errorf("%s> requires a SQL template or query", operator)
+			}
+			if err := workflow.CheckCommand(query); err != nil {
+				return taskResult{}, err
+			}
+			if operator == "bq" {
+				return q.runBQ(ctx, n, all, query)
+			}
+			return q.runPG(ctx, n, all, files, query, log)
 		}
 		if operator == "mail" {
 			body, err := q.templateCommand(ctx, files, all, "body", "body", settings.ExtendedSyntax)
@@ -344,7 +420,11 @@ func (q *scheduler) operate(ctx context.Context, n *step, all *config.Object, se
 			return taskResult{}, q.host.Mail(ctx, MailTask{all, body, log, files})
 		}
 		if operator == "call" {
-			body, err := workflow.Call(project, dir, all)
+			load := workflow.Call
+			if q.host.StoredZones {
+				load = workflow.CallStored
+			}
+			body, err := load(project, dir, all)
 			return taskResult{subtasks: body}, err
 		}
 		defaults, err := all.Nested(operator)
@@ -354,16 +434,19 @@ func (q *scheduler) operate(ctx context.Context, n *step, all *config.Object, se
 		if defaults != nil {
 			// Unlike sh and py, rb can be ordinary data in existing projects.
 			// Validate inherited defaults only where they become executable.
-			if operator == "rb" {
+			if operator == "rb" || operator == "embulk" {
 				if err := workflow.ValidateDefaults(defaults); err != nil {
-					return taskResult{}, fmt.Errorf("rb: %w", err)
+					return taskResult{}, fmt.Errorf("%s: %w", operator, err)
 				}
 			}
 			all = config.Merge(defaults, all)
 		}
 		workdir := filepath.Join(project, dir)
 		if operator == "py" || operator == "rb" {
-			return q.runScript(ctx, operator, workdir, all, secrets, log)
+			return q.runScript(ctx, operator, project, workdir, all, secrets, log)
+		}
+		if operator == "embulk" {
+			return taskResult{}, q.runEmbulk(ctx, project, dir, all, secrets, settings.ExtendedSyntax, log)
 		}
 		return taskResult{}, q.runShell(ctx, project, workdir, all, secrets, log)
 	default:
@@ -413,8 +496,14 @@ func (a *Attempt) executeCommand(cmd *exec.Cmd, label string, log TaskLog) error
 	// Signal only this invocation's group. Never schedule a later escalation
 	// against a numeric PID that may have been recycled after Wait.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stop := cmd.Cancel
 	cmd.Cancel = func() error {
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if stop != nil {
+			if stopErr := stop(); stopErr != nil {
+				return stopErr
+			}
+		}
 		if err == syscall.ESRCH {
 			return os.ErrProcessDone
 		}
@@ -457,7 +546,7 @@ func shellText(value any) (string, error) {
 	if text, ok := value.(string); ok {
 		return text, nil
 	}
-	return config.JSON(value)
+	return config.OperatorJSON(value)
 }
 
 // Unlike python and ruby, shell is an argv prefix, never a command string.
@@ -531,7 +620,7 @@ func (q *scheduler) runShell(ctx context.Context, project, workdir string, all *
 			continue
 		}
 		if field.Value == nil {
-			return fmt.Errorf("parameter %q is required but null", field.Key)
+			return fmt.Errorf("Parameter '%s' is required but null (config)", field.Key)
 		}
 		text, err := shellText(field.Value)
 		if err != nil {
@@ -561,12 +650,14 @@ func (q *scheduler) runShell(ctx context.Context, project, workdir string, all *
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Dir = workdir
-	cmd.Env = append(append(taskEnv(cmd), env...), privileged...)
 	if err := os.WriteFile(filepath.Join(dir, "runner.sh"), []byte(script), 0600); err != nil {
 		return err
 	}
+	cmd, release, err := q.command(ctx, project, workdir, all, argv, append(env, privileged...))
+	if err != nil {
+		return err
+	}
+	defer release()
 	err = q.runCommand(cmd, "Command", log)
 	if err != nil && !errors.Is(err, ErrUnknown) {
 		return fmt.Errorf("%w (runtime)", err)

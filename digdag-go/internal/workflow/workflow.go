@@ -2,6 +2,7 @@
 package workflow
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -36,22 +37,24 @@ const (
 	serverMode
 	inspectMode
 	dryRunMode
+	siblingMode // Java project registration, not execution or check
 )
 
 type Task struct {
-	FullName  string
-	Operator  string
-	Export    *config.Object
-	Local     *config.Object // nil for a group, including an empty one
-	OnError   *config.Object
-	Check     *config.Object
-	RetrySpec any
-	Retry     Retry
-	Children  []*Task
-	Upstream  []int // indexes of earlier siblings, not positions in a flattened workflow
-	parent    *Task
-	mode      compileMode
-	localKey  string // only set when the local journal path differs from FullName
+	FullName string
+	Operator string
+	Export   *config.Object
+	Local    *config.Object // nil for a group, including an empty one
+	OnError  *config.Object
+	Check    *config.Object
+	Controls *config.Object // declared controls omitted from Local, for server history
+	Retry    Retry
+	Children []*Task
+	Upstream []int // indexes of earlier siblings, not positions in a flattened workflow
+	parent   *Task
+	mode     compileMode
+	stored   bool   // replay must reconstruct previously accepted tasks without dispatching them
+	localKey string // only set when the local journal path differs from FullName
 }
 
 var invalidTaskChar = regexp.MustCompile("[^a-zA-Z_0-9=\\[\\]{}%&@`,.^-]")
@@ -83,7 +86,8 @@ func checkStoredRoot(name string) error {
 	return CheckWorkflowRoot(name)
 }
 
-// Load validates the project's workflow files but compiles only the requested one.
+// Load checks the static structure of every visible workflow. Only the
+// selected one needs executable operators, schedules and runtime controls.
 func Load(project, arg string, params *config.Object, dryRun bool) (Workflow, error) {
 	if err := ValidateParams(params); err != nil {
 		return Workflow{}, err
@@ -119,7 +123,7 @@ func LoadNamed(project, name string, dryRun bool) (Workflow, error) {
 	if dryRun {
 		mode = dryRunMode
 	}
-	flows, err := load(project, name, mode, CheckWorkflowRoot)
+	flows, err := load(project, name, mode, CheckWorkflowRoot, false)
 	if err != nil || len(flows) == 0 {
 		return Workflow{}, err
 	}
@@ -128,13 +132,20 @@ func LoadNamed(project, name string, dryRun bool) (Workflow, error) {
 
 // LoadProject validates every workflow before publishing a server revision.
 func LoadProject(project string) ([]Workflow, error) {
-	return load(project, "", serverMode, CheckWorkflowRoot)
+	return load(project, "", serverMode, CheckWorkflowRoot, false)
+}
+
+// LoadStoredProject validates live files with the timezone rules used to
+// restore a revision an earlier binary already accepted. New publications
+// still go through LoadProject.
+func LoadStoredProject(project string) ([]Workflow, error) {
+	return load(project, "", serverMode, CheckWorkflowRoot, true)
 }
 
 // RestoreProject reconstructs an already accepted archive in its original
 // filename order. Its definition IDs are referenced by saved attempts.
 func RestoreProject(project string) ([]Workflow, error) {
-	return load(project, "", serverMode, checkStoredRoot)
+	return load(project, "", serverMode, checkStoredRoot, true)
 }
 
 // RestoreDefinition compiles a scheduler revision from its expanded
@@ -147,13 +158,13 @@ func RestoreDefinition(name, zone string, body *config.Object) (Workflow, error)
 		return Workflow{}, err
 	}
 	body.Set("timezone", zone)
-	return compile(name, body, serverMode)
+	return compile(name, body, serverMode, true)
 }
 
 // InspectProject returns static definitions for check. The CLI reports
 // these before trying to resolve any of the project's schedules.
 func InspectProject(project string) ([]Workflow, error) {
-	return load(project, "", inspectMode, CheckWorkflowRoot)
+	return load(project, "", inspectMode, CheckWorkflowRoot, false)
 }
 
 // ValidIdentifier applies Java's String.length limit to project and
@@ -182,7 +193,7 @@ func ValidProjectName(name string) bool {
 		!strings.ContainsAny(name, "/\\\r\n") && !strings.HasSuffix(name, ".dig")
 }
 
-func load(project, name string, mode compileMode, checkRoot func(string) error) ([]Workflow, error) {
+func workflowNames(project string) ([]string, error) {
 	filter, err := ReadProjectFilter(project)
 	if err != nil {
 		return nil, err
@@ -191,14 +202,29 @@ func load(project, name string, mode compileMode, checkRoot func(string) error) 
 	if err != nil {
 		return nil, err
 	}
-	var flows []Workflow
+	var names []string
 	for _, entry := range entries {
 		file := entry.Name()
 		stem, ok := strings.CutSuffix(file, ".dig")
-		if !ok || !entry.Type().IsRegular() || !filter.Include(file, false) {
+		if !ok || !filter.Include(file, false) {
 			continue
 		}
-		root, err := readWorkflow(project, stem, false)
+		if workflowFile(project, file, entry) {
+			names = append(names, stem)
+		}
+	}
+	return names, nil
+}
+
+func load(project, name string, mode compileMode, checkRoot func(string) error, stored bool) ([]Workflow, error) {
+	names, err := workflowNames(project)
+	if err != nil {
+		return nil, err
+	}
+	var flows []Workflow
+	for _, stem := range names {
+		sibling := name != "" && stem != name
+		root, err := readWorkflow(project, stem, sibling)
 		if err != nil {
 			return nil, err
 		}
@@ -206,13 +232,21 @@ func load(project, name string, mode compileMode, checkRoot func(string) error) 
 		if err := checkRoot(stem); err != nil {
 			return nil, err
 		}
-		if name == "" || stem == name {
-			w, err := compile(stem, root, mode)
-			if err != nil {
-				return nil, err
+		if sibling {
+			if err := checkArchiveRoot(root); err != nil {
+				return nil, fmt.Errorf("%s.dig: %w", stem, err)
 			}
-			flows = append(flows, w)
+			task := Task{FullName: "+" + stem, mode: siblingMode}
+			if err := task.group(root); err != nil {
+				return nil, fmt.Errorf("%s.dig: %w", stem, err)
+			}
+			continue
 		}
+		w, err := compile(stem, root, mode, stored)
+		if err != nil {
+			return nil, err
+		}
+		flows = append(flows, w)
 	}
 	return flows, nil
 }
@@ -224,11 +258,43 @@ func CheckArchiveWorkflow(project, stem string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := root.Nested("_export"); err != nil {
+	return checkArchiveRoot(root)
+}
+
+// CheckCopiedArchiveWorkflow validates a workflow copied from outside the
+// project. Includes still resolve from the archive name, as Java does.
+func CheckCopiedArchiveWorkflow(project, name, source string) error {
+	data, err := os.ReadFile(source)
+	if err != nil {
 		return err
 	}
-	_, err = workflowLocation(root)
+	root, err := config.LoadWorkflowSource(bytes.NewReader(data), filepath.Join(project, name), false)
+	if err != nil {
+		return err
+	}
+	if err := validateFile(root, true); err != nil {
+		return err
+	}
+	return checkArchiveRoot(root)
+}
+
+func checkArchiveRoot(root *config.Object) error {
+	if _, err := taskExport(root); err != nil {
+		return err
+	}
+	_, err := workflowLocation(root, false)
 	return err
+}
+
+func workflowFile(project, name string, entry os.DirEntry) bool {
+	if entry.Type().IsRegular() {
+		return true
+	}
+	if entry.Type()&os.ModeSymlink == 0 {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(project, name))
+	return err == nil && info.Mode().IsRegular()
 }
 
 func readWorkflow(project, stem string, archive bool) (*config.Object, error) {
@@ -245,7 +311,12 @@ func readWorkflow(project, stem string, archive bool) (*config.Object, error) {
 func validateFile(root *config.Object, archive bool) error {
 	for _, f := range root.Fields {
 		switch f.Key {
-		case "timezone", "schedule", "sla", "_export", "_error", "_check", "_retry", "_parallel":
+		case "_error", "_check", "_retry":
+			if f.Value == nil {
+				return atField(f, fmt.Errorf("%s must not be null", f.Key))
+			}
+			continue
+		case "timezone", "schedule", "sla", "_export", "_parallel":
 			continue
 		}
 		if !ValidTaskName(f.Key) {
@@ -263,14 +334,10 @@ func validateFile(root *config.Object, archive bool) error {
 	return nil
 }
 
-func workflowLocation(selected *config.Object) (*time.Location, error) {
+func workflowLocation(selected *config.Object, stored bool) (*time.Location, error) {
 	for _, f := range selected.Fields {
 		if f.Key == "timezone" {
-			zone, ok := f.Value.(string)
-			if !ok || zone == "" || zone == "Local" {
-				return nil, fmt.Errorf("%s:%d: expected a timezone name", f.File, f.Line)
-			}
-			loc, err := schedule.Location(zone)
+			loc, err := timezone(f.Value, stored)
 			if err != nil {
 				return nil, fmt.Errorf("%s:%d: %w", f.File, f.Line, err)
 			}
@@ -280,12 +347,27 @@ func workflowLocation(selected *config.Object) (*time.Location, error) {
 	return time.UTC, nil
 }
 
-func compile(name string, selected *config.Object, mode compileMode) (Workflow, error) {
-	loc, err := workflowLocation(selected)
+// An empty timezone is the default, as in Java.
+func timezone(value any, stored bool) (*time.Location, error) {
+	zone, ok := value.(string)
+	if !ok && value != nil {
+		return nil, errors.New("expected a timezone name")
+	}
+	if zone = strings.TrimFunc(zone, func(r rune) bool { return r <= ' ' }); zone == "" {
+		return time.UTC, nil
+	}
+	if stored {
+		return schedule.StoredLocation(zone)
+	}
+	return schedule.Location(zone)
+}
+
+func compile(name string, selected *config.Object, mode compileMode, stored bool) (Workflow, error) {
+	loc, err := workflowLocation(selected, stored)
 	if err != nil {
 		return Workflow{}, err
 	}
-	w := Workflow{Name: name, Location: loc, Root: &Task{FullName: "+" + name, mode: mode}}
+	w := Workflow{Name: name, Location: loc, Root: &Task{FullName: "+" + name, mode: mode, stored: stored}}
 	switch mode {
 	case serverMode:
 		w.Config = selected.Without("timezone")
@@ -331,7 +413,7 @@ func (t *Task) LocalKey() string {
 }
 
 func (t *Task) child(key string) *Task {
-	child := &Task{FullName: t.FullName + key, parent: t, mode: t.mode}
+	child := &Task{FullName: t.FullName + key, parent: t, mode: t.mode, stored: t.stored}
 	if t.mode == localMode || t.mode == dryRunMode {
 		// '~' cannot occur in a raw name. Quote only keys that older Go
 		// sessions could not represent, leaving generated edges untouched.
@@ -388,32 +470,113 @@ func (t *Task) ErrorTask(export *config.Object) (*Task, error) {
 	return t.generated("^error", body)
 }
 
-func (t *Task) control(f config.Field) error {
-	switch f.Key {
-	case "_retry":
-		t.RetrySpec = f.Value
-		// WorkflowExecutor checks the unevaluated group policy. A template
-		// can enable a direct operator retry, but not a group retry.
-		policy, err := parseRetry(f.Value, true)
-		t.Retry = policy
-		return err
-	case "_check", "_error":
-		body, ok := f.Value.(*config.Object)
-		if !ok {
-			return fmt.Errorf("%s must be a mapping", f.Key)
+// WorkflowFile and TaskConfig read a null or empty _export as absent.
+func taskExport(body *config.Object) (*config.Object, error) {
+	if body.Get("_export") == nil {
+		return nil, nil
+	}
+	obj, err := body.Nested("_export")
+	if obj != nil && len(obj.Fields) == 0 {
+		return nil, nil
+	}
+	return obj, err
+}
+
+func controlValue(export, body *config.Object, key string) (any, bool) {
+	var value any
+	if export != nil {
+		value = export.Get(key)
+	}
+	if !body.Has(key) {
+		return value, export != nil && export.Has(key)
+	}
+	local := body.Get(key)
+	base, _ := value.(*config.Object)
+	override, _ := local.(*config.Object)
+	if base != nil && override != nil {
+		return config.Merge(base, override), true
+	}
+	return local, true
+}
+
+// The owner's hooks and group policy use only its own export and local
+// settings. Keep the original declarations, not the merge, in task history.
+func (t *Task) controls(body *config.Object) error {
+	if t.mode == siblingMode {
+		// WorkflowCompiler validates the declared failure handler, not
+		// hooks inherited from _export or branches generated on success.
+		if body.Get("_error") == nil {
+			return nil
 		}
-		if f.Key == "_check" {
-			t.Check = body
-		} else if len(body.Fields) != 0 {
-			// An invalid error handler cannot report its own compilation
-			// failure. Validate eagerly, unlike _check and _do.
-			if _, err := t.generated("^error", body); err != nil {
+		hook, err := body.Nested("_error")
+		if err != nil || len(hook.Fields) == 0 {
+			return err
+		}
+		_, err = t.generated("^error", hook)
+		return err
+	}
+	export, err := taskExport(body)
+	if err != nil {
+		return err
+	}
+	if t.mode != inspectMode && export != nil {
+		for _, f := range export.Fields {
+			switch f.Key {
+			case "_error", "_check", "_retry":
+				continue
+			case "_workdir":
+				err = validateWorkdir(f.Value)
+			default:
+				err = validateParam(f)
+			}
+			if err != nil {
+				return atField(f, err)
+			}
+		}
+		t.Export = export
+	}
+	for _, key := range [...]string{"_retry", "_check", "_error"} {
+		if t.mode == inspectMode && key != "_error" || t.mode == dryRunMode && key == "_retry" && t.Local != nil {
+			continue
+		}
+		value, present := controlValue(t.Export, body, key)
+		if !present {
+			continue
+		}
+		if t.mode == serverMode && body.Has(key) && (key != "_retry" || t.Local == nil) {
+			t.declare(key, body.Get(key))
+		}
+		if key == "_retry" {
+			if err := t.retryPolicy(value); err != nil {
 				return err
 			}
-			t.OnError = body
+			continue
+		}
+		if value == nil {
+			continue // a null local hook clears the exported one
+		}
+		hook, ok := value.(*config.Object)
+		if !ok {
+			return fmt.Errorf("%s must be a mapping", key)
+		}
+		if key == "_check" {
+			t.Check = hook
+		} else if len(hook.Fields) != 0 {
+			// An invalid handler cannot report its own compilation failure.
+			if _, err := t.generated("^error", hook); err != nil {
+				return err
+			}
+			t.OnError = hook
 		}
 	}
 	return nil
+}
+
+func (t *Task) declare(key string, value any) {
+	if t.Controls == nil {
+		t.Controls = &config.Object{}
+	}
+	t.Controls.Set(key, value)
 }
 
 func (t *Task) Size() int {
@@ -435,30 +598,36 @@ func atField(f config.Field, err error) error {
 // A group's controls apply only to its direct children. Compile even branches
 // that a later selector may exclude before starting any child.
 func (t *Task) group(body *config.Object) error {
+	if err := t.controls(body); err != nil {
+		return err
+	}
 	var parallel bool
 	var limit int
 	var err error
 	for _, f := range body.Fields {
 		switch f.Key {
 		case "_parallel":
-			parallel, limit, err = parallelism(f.Value)
-		case "_export":
-			if t.mode == inspectMode {
-				_, err = body.Nested("_export")
+			if t.mode == siblingMode {
+				parallel, err = registrationParallel(f.Value)
 			} else {
-				t.Export, err = exports(f.Value)
+				parallel, limit, err = parallelism(f.Value)
 			}
-		case "_retry", "_error", "_check":
-			if t.mode != inspectMode || f.Key == "_error" {
-				err = t.control(f)
+			if t.mode == serverMode {
+				t.declare(f.Key, f.Value)
 			}
+		case "_export", "_retry", "_error", "_check":
+			// Resolved together before descending into children.
 		case "_after", "_background":
 			// Validated by the parent when adding this group.
 		case "timezone":
 			// Only the workflow's own timezone counts, and compile has read it.
 			// Java ignores any value here, so an included file can carry one.
+		case "_secrets":
+			if t.mode != siblingMode {
+				return atField(f, fmt.Errorf("invalid task name or unsupported group key %q", f.Key))
+			}
 		case "schedule", "sla":
-			if t.parent != nil {
+			if t.parent != nil && t.mode != siblingMode {
 				return fmt.Errorf("%s is only supported at workflow level", f.Key)
 			}
 		default:
@@ -478,6 +647,9 @@ func (t *Task) group(body *config.Object) error {
 			continue
 		}
 		cfg, ok := f.Value.(*config.Object)
+		if !ok && t.mode == siblingMode {
+			cfg, ok = orderedTask(f.Value)
+		}
 		if !ok {
 			return atField(f, fmt.Errorf("%s: expected a mapping", f.Key))
 		}
@@ -486,6 +658,12 @@ func (t *Task) group(body *config.Object) error {
 		background, err := child.compile(cfg, parallel, names)
 		if err != nil {
 			return atField(f, fmt.Errorf("%s: %w", child.FullName, err))
+		}
+		if t.mode == siblingMode {
+			if parallel {
+				names[f.Key] = i
+			}
+			continue // no execution graph or dependency batches to retain
 		}
 		if parallel {
 			names[f.Key] = i
@@ -521,6 +699,40 @@ func (t *Task) group(body *config.Object) error {
 	return nil
 }
 
+// Java's getNestedOrderedOrGetEmpty overlays an array of mappings in
+// declaration order. setAll replaces whole values, unlike config.Merge.
+func orderedTask(value any) (*config.Object, bool) {
+	items, ok := value.([]any)
+	if !ok {
+		return nil, false
+	}
+	out := &config.Object{}
+	for _, item := range items {
+		obj, ok := item.(*config.Object)
+		if !ok {
+			return nil, false
+		}
+		for _, f := range obj.Fields {
+			out.Set(f.Key, f.Value)
+		}
+	}
+	return out, true
+}
+
+// Java treats a nonpositive limit as unbounded, ignoring extra keys.
+// The selected workflow still requires an explicit positive limit.
+func registrationParallel(value any) (bool, error) {
+	switch v := value.(type) {
+	case *config.Object:
+		if _, err := strconv.ParseInt(strings.TrimSpace(fmt.Sprint(v.Get("limit"))), 10, 32); err == nil {
+			return true, nil
+		}
+	case bool, string:
+		return config.Boolean(v)
+	}
+	return false, errors.New("invalid _parallel format")
+}
+
 func boolean(value any) (bool, error) {
 	switch value {
 	case true, "true", "True", "TRUE":
@@ -552,52 +764,97 @@ func parallelism(value any) (bool, int, error) {
 	return enabled, 0, nil
 }
 
-func (t *Task) compile(body *config.Object, parallel bool, names map[string]int) (bool, error) {
-	preview := t.mode == inspectMode || t.mode == dryRunMode
-	if preview && body.Has("_disable") {
-		disabled, err := boolean(body.Get("_disable"))
-		if err != nil || disabled {
-			return false, err
+func disabledTask(body *config.Object) (bool, error) {
+	if body.Has("_disable") {
+		disabled, err := config.Boolean(body.Get("_disable"))
+		if err != nil {
+			return false, fmt.Errorf("_disable: %w", err)
 		}
-		body = body.Without("_disable")
+		if disabled {
+			// Java reads immediate child mappings before discarding the
+			// contents. The named group still occupies a foreground slot.
+			for _, f := range body.Fields {
+				if strings.HasPrefix(f.Key, "+") && !childMapping(f.Value) {
+					return false, atField(f, fmt.Errorf("%s: expected a mapping or array of mappings", f.Key))
+				}
+			}
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (t *Task) dependency(f config.Field, parallel bool, names map[string]int) (bool, error) {
+	var background bool
+	switch f.Key {
+	case "_background":
+		if f.Value != nil {
+			var err error
+			if t.mode == siblingMode {
+				background, err = config.Boolean(f.Value)
+			} else {
+				background, err = boolean(f.Value)
+			}
+			if err != nil {
+				return false, fmt.Errorf("_background: %w", err)
+			}
+		}
+		if background && parallel {
+			return false, errors.New("_background: true is invalid under _parallel")
+		}
+	case "_after":
+		if !parallel {
+			return false, errors.New("_after requires a parallel parent")
+		}
+		if f.Value == nil {
+			return false, nil
+		}
+		after, ok := f.Value.([]any)
+		if !ok {
+			return false, errors.New("_after expects an array of earlier sibling names")
+		}
+		for _, v := range after {
+			name, ok := v.(string)
+			if !ok {
+				return false, errors.New("_after expects sibling names")
+			}
+			index, found := names[name]
+			if !found {
+				return false, fmt.Errorf("Dependency task '%s' does not exist", name)
+			}
+			if t.mode != siblingMode {
+				t.Upstream = append(t.Upstream, index)
+			}
+		}
+	}
+	return background, nil
+}
+
+func (t *Task) compile(body *config.Object, parallel bool, names map[string]int) (bool, error) {
+	preview := t.mode == inspectMode || t.mode == dryRunMode || t.mode == siblingMode
+	disabled, err := disabledTask(body)
+	if err != nil {
+		return false, err
+	}
+	if disabled {
+		if t.mode == serverMode {
+			t.declare("_disable", true)
+		}
+		return false, nil
 	}
 	var background, children bool
 	var op string
 	for _, f := range body.Fields {
 		switch {
-		case f.Key == "_background":
-			if f.Value != nil {
-				var err error
-				background, err = boolean(f.Value)
-				if err != nil {
-					return false, fmt.Errorf("_background: %w", err)
-				}
+		case f.Key == "_background" || f.Key == "_after":
+			if t.mode == siblingMode && names == nil {
+				continue // root of a separately compiled failure handler
 			}
-			if background && parallel {
-				return false, errors.New("_background: true is invalid under _parallel")
+			bg, err := t.dependency(f, parallel, names)
+			if err != nil {
+				return false, err
 			}
-		case f.Key == "_after":
-			if !parallel {
-				return false, errors.New("_after requires a parallel parent")
-			}
-			if f.Value == nil {
-				continue
-			}
-			after, ok := f.Value.([]any)
-			if !ok {
-				return false, errors.New("_after expects an array of earlier sibling names")
-			}
-			for _, v := range after {
-				name, ok := v.(string)
-				if !ok {
-					return false, errors.New("_after expects sibling names")
-				}
-				index, found := names[name]
-				if !found {
-					return false, fmt.Errorf("Dependency task '%s' does not exist", name)
-				}
-				t.Upstream = append(t.Upstream, index)
-			}
+			background = background || bg
 		case f.Key == "_type" && preview:
 			// Java counts only shorthand keys, then prefers an explicit type.
 		case f.Key == "_type" || strings.HasSuffix(f.Key, ">"):
@@ -618,13 +875,9 @@ func (t *Task) compile(body *config.Object, parallel bool, names map[string]int)
 	if children {
 		return false, errors.New("A task can't have subtasks")
 	}
-	if t.mode == inspectMode {
+	if t.mode == inspectMode || t.mode == siblingMode {
 		t.Local = body
-		// Unlike _do and _check, an error handler must compile up front.
-		if body.Has("_error") {
-			return background, t.control(config.Field{Key: "_error", Value: body.Get("_error")})
-		}
-		return background, nil
+		return background, t.controls(body)
 	}
 	return background, t.action(body, parallel, op)
 }
@@ -637,21 +890,19 @@ func validateWorkdir(value any) error {
 	return nil
 }
 
-func exports(value any) (*config.Object, error) {
-	obj, ok := value.(*config.Object)
-	if !ok {
-		return nil, errors.New("_export must be a mapping")
-	}
-	for _, f := range obj.Fields {
-		if f.Key == "_workdir" {
-			if err := validateWorkdir(f.Value); err != nil {
-				return nil, err
+func childMapping(value any) bool {
+	switch v := value.(type) {
+	case *config.Object:
+		return true
+	case []any:
+		for _, item := range v {
+			if _, ok := item.(*config.Object); !ok {
+				return false
 			}
-		} else if err := validateParam(f); err != nil {
-			return nil, err
 		}
+		return true
 	}
-	return obj, nil
+	return false
 }
 
 var operatorTemplate = regexp.MustCompile(`\$\{([a-z]+):`)
@@ -737,8 +988,14 @@ func validateParam(f config.Field) error {
 	switch f.Key {
 	// _secrets mounts are merged like other parameters. _env applies only
 	// in the task that declares it.
-	case "_type", "_command", "_workdir", "_env", "_error", "_check", "_retry", "docker", "command_executor":
+	case "_type", "_command", "_workdir", "_env", "_error", "_check", "_retry", "command_executor":
 		return fmt.Errorf("unsupported execution parameter %q", f.Key)
+	case "docker":
+		// Other operators ignore a mapping, like Java. A scalar is never valid.
+		if _, ok := f.Value.(*config.Object); !ok {
+			return errors.New("Parameter 'docker' must be an object")
+		}
+		return nil
 	case "shell":
 		// The shape matters only to sh>, after overrides. Reject unsupported
 		// templates in literal arguments before any task can run.
@@ -750,7 +1007,7 @@ func validateParam(f config.Field) error {
 				}
 			}
 		}
-	case "pg", "mail":
+	case "pg", "mail", "bq":
 		if defaults, ok := f.Value.(*config.Object); ok && defaults.Has("password") {
 			return fmt.Errorf("%s> requires a secret, not a password parameter", f.Key)
 		}
@@ -792,55 +1049,21 @@ func validateDefaults(f config.Field) error {
 
 func (task *Task) action(body *config.Object, parallel bool, op string) error {
 	task.Local = &config.Object{}
+	if err := task.controls(body); err != nil {
+		return err
+	}
 	for _, f := range body.Fields {
 		switch {
-		case f.Key == "_export":
-			export, err := exports(f.Value)
-			if err != nil {
-				return err
-			}
-			task.Export = export
+		case f.Key == "_export", f.Key == "_error", f.Key == "_check":
 			continue
-		case task.mode == dryRunMode && f.Key == "_retry":
-			// Evaluate and display the setting without starting an operator retry.
-		case f.Key == "_retry", f.Key == "_error", f.Key == "_check":
-			if err := task.control(f); err != nil {
-				return err
-			}
-			if f.Key != "_retry" {
-				continue
-			}
+		case f.Key == "_retry", f.Key == "_disable":
+			// Unlike the hooks, these remain visible to the operator.
 		case f.Key == "_after" || f.Key == "_background" && !parallel:
 			continue
 		case f.Key == op || task.mode == dryRunMode && strings.HasSuffix(f.Key, ">"):
 			// A shorthand alongside an explicit type is just data in a preview.
-		case f.Key == "_workdir":
-			if err := validateWorkdir(f.Value); err != nil {
-				return err
-			}
-		case (f.Key == "project_id" || f.Key == "retry_attempt_name") && (body.Has("require>") || body.Get("_type") == "require"):
-			// These select the dependency, not the caller's runtime identity.
-			if text, ok := f.Value.(string); ok {
-				if err := CheckCommand(text); err != nil {
-					return err
-				}
-			}
-		case f.Key == "rb" && (op == "rb>" || body.Get("_type") == "rb"):
-			if err := validateDefaults(f); err != nil {
-				return err
-			}
-		case f.Key == "_command", f.Key == "_do", f.Key == "_else_do":
-			// Check against the selected operator below.
-		case f.Key == "_secrets":
-			// Like Java, any task can declare mounts; they apply when used.
-		case f.Key == "_env":
-			if err := checkEnv(f.Value); err != nil {
-				return err
-			}
-		case strings.HasPrefix(f.Key, "_") && f.Key != "_parallel" && f.Key != "_background":
-			return fmt.Errorf("unsupported task setting %q", f.Key)
 		default:
-			if err := validateParam(f); err != nil {
+			if err := actionSetting(body, op, f); err != nil {
 				return err
 			}
 		}
@@ -856,22 +1079,131 @@ func (task *Task) action(body *config.Object, parallel bool, op string) error {
 		}
 		task.Operator = strings.TrimSuffix(op, ">")
 	}
-	if body.Has("_env") && task.Operator != "sh" && task.Operator != "py" && task.Operator != "rb" {
-		return errors.New("_env is only supported for sh>, py> and rb>")
+	if !task.stored && commandOperator(task.Operator) {
+		if err := task.CheckExecutor(task.Local); err != nil {
+			return err
+		}
+		for owner := task; owner != nil; owner = owner.parent {
+			if owner.Export != nil {
+				if err := task.CheckExecutor(owner.Export); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if body.Has("_env") && !commandOperator(task.Operator) {
+		return errors.New("_env is only supported for sh>, py>, rb> and embulk>")
+	}
+	if task.Operator == "http" || task.Operator == "http_call" {
+		// Java ignores these, and sends the request without the credential.
+		for _, name := range []string{"authorization", "secrets"} {
+			if body.Has(name) {
+				return fmt.Errorf("unsupported http> setting %s: use the secret http.authorization or an Authorization header", name)
+			}
+		}
 	}
 	if task.mode == dryRunMode && task.Operator != "" {
 		if text, ok := command.(string); ok {
-			if task.Operator == "sh" || task.Operator == "echo" || task.Operator == "fail" {
+			switch task.Operator {
+			case "sh", "echo", "fail", "http", "http_call":
 				return CheckScript(text)
 			}
 			return CheckCommand(text)
 		}
 		return nil
 	}
-	if body.Has("_do") && task.Operator != "if" && task.Operator != "for_each" && task.Operator != "loop" && task.Operator != "for_range" ||
-		body.Has("_else_do") && task.Operator != "if" {
+	if body.Has("_do") && !branchOperator(task.Operator) || body.Has("_else_do") && task.Operator != "if" {
 		return errors.New("unsupported _do or _else_do for this operator")
 	}
+	return task.validateOperator(body, op, command)
+}
+
+func commandOperator(op string) bool {
+	return op == "sh" || op == "py" || op == "rb" || op == "embulk"
+}
+
+// CheckExecutor rejects remote command settings before any local or Docker
+// invocation. Check the effective inputs too: a script, expression or stored
+// revision can supply settings that were not visible at publication.
+func (task *Task) CheckExecutor(params *config.Object) error {
+	if !commandOperator(task.Operator) {
+		return nil
+	}
+	if key := executorSetting(params); key != "" {
+		return fmt.Errorf("%s> unsupported execution parameter %q; refusing local or Docker fallback", task.Operator, key)
+	}
+	if defaults, ok := params.Get(task.Operator).(*config.Object); ok {
+		if key := executorSetting(defaults); key != "" {
+			return fmt.Errorf("%s> unsupported execution parameter %q; refusing local or Docker fallback", task.Operator, task.Operator+"."+key)
+		}
+	}
+	return nil
+}
+
+// Java reads a literal agent.command_executor.ecs key. Dotted -p and
+// params.* assignments instead create nested objects. Report neither
+// user-chosen subkeys (e.g. cluster names) nor their values.
+func executorSetting(params *config.Object) string {
+	for _, f := range params.Fields {
+		switch f.Key {
+		case "command_executor", "ecs", "kubernetes":
+			return f.Key
+		case "agent":
+			if agent, ok := f.Value.(*config.Object); ok && agent.Has("command_executor") {
+				return "agent.command_executor"
+			}
+		case "agent.command_executor", "ecs.task_definition_arn":
+			return f.Key
+		default:
+			if strings.HasPrefix(f.Key, "agent.command_executor.") {
+				return "agent.command_executor.*"
+			}
+			if strings.HasPrefix(f.Key, "kubernetes.") {
+				return "kubernetes.*"
+			}
+		}
+	}
+	return ""
+}
+
+func branchOperator(op string) bool {
+	return op == "if" || op == "for_each" || op == "loop" || op == "for_range"
+}
+
+func actionSetting(body *config.Object, op string, f config.Field) error {
+	switch {
+	case f.Key == "_workdir":
+		return validateWorkdir(f.Value)
+	case (f.Key == "project_id" || f.Key == "retry_attempt_name") && (body.Has("require>") || body.Get("_type") == "require"):
+		// These select the dependency, not the caller's runtime identity.
+		if text, ok := f.Value.(string); ok {
+			if err := CheckCommand(text); err != nil {
+				return err
+			}
+		}
+	case f.Key == "rb" && (op == "rb>" || body.Get("_type") == "rb"):
+		return validateDefaults(f)
+	case f.Key == "_command", f.Key == "_do", f.Key == "_else_do":
+		// Check against the selected operator below.
+	case f.Key == "_secrets":
+		// Like Java, any task can declare mounts; they apply when used.
+	case f.Key == "_env":
+		return checkEnv(f.Value)
+	case strings.HasPrefix(f.Key, "_") && f.Key != "_parallel" && f.Key != "_background":
+		return fmt.Errorf("unsupported task setting %q", f.Key)
+	default:
+		return validateParam(f)
+	}
+	return nil
+}
+
+type unsupportedOperator string
+
+func (op unsupportedOperator) Error() string {
+	return fmt.Sprintf("unsupported operator %q", string(op)+">")
+}
+
+func (task *Task) validateOperator(body *config.Object, op string, command any) error {
 	switch task.Operator {
 	case "echo":
 		switch v := command.(type) {
@@ -890,13 +1222,13 @@ func (task *Task) action(body *config.Object, parallel bool, op string) error {
 			return CheckCommand(message)
 		}
 		return fmt.Errorf("%s> requires a message", task.Operator)
-	case "s3_wait":
+	case "s3_wait", "gcs_wait":
 		if task.mode != serverMode {
-			return errors.New("s3_wait> requires server project credentials")
+			return fmt.Errorf("%s> requires server project credentials", task.Operator)
 		}
 		if command != nil {
 			if _, ok := command.(string); !ok {
-				return errors.New("expected an s3_wait> object path")
+				return fmt.Errorf("expected a %s> object path", task.Operator)
 			}
 		}
 		return nil
@@ -928,7 +1260,47 @@ func (task *Task) action(body *config.Object, parallel bool, op string) error {
 			return errors.New("py> requires a Python command")
 		}
 		return CheckCommand(method)
-	case "pg", "mail":
+	case "embulk":
+		switch v := command.(type) {
+		case nil:
+			return nil // config can come from operator defaults
+		case string:
+			if v == "" {
+				return errors.New("embulk> requires a YAML filename or config")
+			}
+			return CheckCommand(v)
+		default:
+			return errors.New("embulk> requires a YAML filename")
+		}
+	case "bq_load", "bq_extract", "bq_ddl":
+		if task.mode != serverMode {
+			return fmt.Errorf("%s> requires server project credentials", task.Operator)
+		}
+		if body.Has("password") {
+			return fmt.Errorf("%s> requires a secret, not a password parameter", task.Operator)
+		}
+		if task.Operator == "bq_ddl" {
+			if command != nil && command != "" {
+				return errors.New("bq_ddl> expects an empty command and named actions")
+			}
+			return nil
+		}
+		if text, ok := command.(string); ok && text != "" {
+			return CheckCommand(text)
+		}
+		if list, ok := command.([]any); ok && task.Operator == "bq_load" && len(list) > 0 {
+			for _, v := range list {
+				if text, ok := v.(string); !ok || text == "" || CheckCommand(text) != nil {
+					return errors.New("bq_load> expects GCS source URIs")
+				}
+			}
+			return nil
+		}
+		return fmt.Errorf("%s> expects a nonempty source", task.Operator)
+	case "pg", "mail", "bq":
+		if task.Operator == "bq" && task.mode != serverMode {
+			return errors.New("bq> requires server project credentials")
+		}
 		if body.Has("password") {
 			return fmt.Errorf("%s> requires a secret, not a password parameter", task.Operator)
 		}
@@ -945,7 +1317,7 @@ func (task *Task) action(body *config.Object, parallel bool, op string) error {
 		if task.Operator == "mail" {
 			return errors.New("mail> expects a body filename or a mapping with data")
 		}
-		return errors.New("pg> expects a SQL filename or a mapping with data")
+		return fmt.Errorf("%s> expects a SQL filename or a mapping with data", task.Operator)
 	case "param_set", "param_get":
 		// The shorthand normally has a null value. Like other local
 		// fields, a supplied command is converted only after evaluation.
@@ -955,8 +1327,14 @@ func (task *Task) action(body *config.Object, parallel bool, op string) error {
 		return nil
 	case "require", "wait", "http", "http_call":
 		text, ok := command.(string)
+		if task.Operator == "http" && (command == nil || ok) {
+			return CheckScript(text) // the secret http.uri can supply the URL
+		}
 		if !ok || text == "" {
 			return fmt.Errorf("%s> requires a nonempty string", task.Operator)
+		}
+		if task.Operator == "http_call" {
+			return CheckScript(text)
 		}
 		return CheckCommand(text)
 	case "call":
@@ -976,6 +1354,6 @@ func (task *Task) action(body *config.Object, parallel bool, op string) error {
 		}
 		return nil
 	default:
-		return fmt.Errorf("unsupported operator %q", task.Operator+">")
+		return unsupportedOperator(task.Operator)
 	}
 }

@@ -164,12 +164,21 @@ func TestRejectBeforeExecution(t *testing.T) {
 		{"negative retry", "+next: {sh>: true, _retry: -1}", "_retry"},
 		{"invalid interval", "+next: {sh>: true, _retry: {limit: 1, interval_type: bogus}}", "_retry"},
 		{"unknown retry key", "+next: {sh>: true, _retry: {limit: 1, intervl: 1}}", "_retry"},
+		{"disabled root", "_disable: true", "_disable"},
+		{"disabled child shape", "+next: {_disable: true, +bad: 3}", "expected a mapping"},
+		{"disabled mixed array", "+next: {_disable: true, +bad: [{sh>: true}, 3]}", "expected a mapping"},
+		{"disabled expression", `+next: {_disable: '${false}', sh>: true}`, "_disable"},
+		{"false on group", "+next: {_disable: false, +child: {sh>: true}}", "_disable"},
+		{"exported handler", "+next: {sh>: true, _export: {_error: {unknown>: x}}}", "unknown>"},
+		{"merged handler", "+next: {sh>: true, _export: {_error: {sh>: true}}, _error: {echo>: ok}}", "more than one operator"},
+		{"exported retry", "+next: {sh>: true, _export: {_retry: {limit: -1}}}", "_retry"},
 		{"invalid leaf handler", "+next: {sh>: true, _error: {echo>: ok, sh>: false}}", "more than one operator"},
 		{"invalid group handler", "+next: {_error: {echo>: ok, sh>: false}, +child: {sh>: true}}", "more than one operator"},
 		{"unsupported leaf handler", "+next: {sh>: true, _error: {td_ddl>: null}}", `unsupported operator "td_ddl>"`},
 		{"unsupported group handler", "_error: {+cleanup: {_type: td_ddl}}", `unsupported operator "td_ddl>"`},
 		{"nested schedule", "+next: {schedule: {daily>: '01:00:00'}, +child: {sh>: true}}", "schedule is only supported at workflow level"},
 		{"nested sla", "+next: {sla: {duration: '00:01'}, +child: {sh>: true}}", "sla is only supported at workflow level"},
+		{"ignored credential", "+next: {http>: 'http://127.0.0.1:1', authorization: Bearer x}", "unsupported http> setting authorization"},
 		{"missing dependency name", "+next: {require>: null}", "require>"},
 		{"identity outside dependency", "+next: {sh>: true, project_id: 2}", "project_id"},
 		{"operator with children", "+next: {sh>: true, +nested: {sh>: true}}", "subtasks"},
@@ -193,6 +202,12 @@ func TestRejectBeforeExecution(t *testing.T) {
 		{"shell argument NUL", `+next: {sh>: true, shell: [sh, "bad\0arg"]}`, "NUL"},
 		{"inherited shell secret", `_export: {sh: {shell: [sh, '${secret:key}']}}`, "secret"},
 		{"unsupported shell executor", `_export: {sh: {shell: [sh], command_executor: docker}}`, "command_executor"},
+		{"ECS task definition", "+next: {sh>: true, ecs: {task_definition_arn: example}}", "ecs"},
+		{"ECS task config", "+next: {py>: main.run, agent.command_executor.ecs: {cluster_name: example}}", "agent.command_executor"},
+		{"Kubernetes exported", "_export: {kubernetes: {pod: {}}}\n+next: {sh>: true}", "kubernetes"},
+		{"Ruby defaults", "_export: {rb: {ecs: {task_definition_arn: example}}}\n+next: {rb>: Main.run}", "rb.ecs"},
+		{"Embulk defaults", "+next: {embulk>: job.yml, embulk: {kubernetes: {}}}", "embulk.kubernetes"},
+		{"remote handler", "+next: {echo>: ok, _error: {sh>: true, agent: {command_executor: {type: kubernetes}}}}", "agent.command_executor"},
 		{"double command", "+next: {sh>: true, _command: false}", "_command"},
 		{"include", "!include : other.yml", "!include"},
 		{"missing command", "+next:\n  sh>:", "command"},
@@ -479,4 +494,19 @@ func TestSessionTimeAcrossDST(t *testing.T) {
 	invoke(t, "", "dst")
 	expectFile(t, "trace", "2016-03-13T03:30:00-07:00|2016-03-13T01:30:00-08:00|-0700\n"+
 		"2016-11-06T01:30:00-07:00|2016-11-06T00:30:00-07:00|-0700\n")
+}
+
+func TestSystemVSessionTimeAcrossDST(t *testing.T) {
+	dir := project(t)
+	t.Chdir(dir)
+	write(t, "dst.dig", `timezone: SystemV/EST5EDT
++show:
+  sh>: echo '${session_time}|${moment(session_time).subtract(1,"hours").format()}|${session_tz_offset}' >> trace
+`)
+	invoke(t, "", "dst", "-t", "2016-04-24 02:30:00")
+	invoke(t, "", "dst", "-t", "2016-04-24 03:30:00")
+	invoke(t, "", "dst", "-t", "2016-10-30 01:30:00")
+	invoke(t, "", "dst")
+	expectFile(t, "trace", "2016-04-24T03:30:00-04:00|2016-04-24T01:30:00-05:00|-0400\n"+
+		"2016-10-30T01:30:00-04:00|2016-10-30T00:30:00-04:00|-0400\n")
 }

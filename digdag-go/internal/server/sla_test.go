@@ -17,8 +17,25 @@ const historicalStart = `{"workflowId":"1","sessionTime":"2016-01-01T00:00:00Z",
 
 func TestSLAScheduledRunVsManualAndBackfill(t *testing.T) {
 	t.Parallel()
+	for _, limit := range []int{4, 8, 9} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			t.Parallel()
+			scheduledSLA(t, limit)
+		})
+	}
+}
+
+func scheduledSLA(t *testing.T, limit int) {
 	settings := directorySettings(t)
-	settings.MaxWorkflowTasks, settings.MaxTaskThreads = 4, 1
+	settings.MaxWorkflowTasks, settings.MaxTaskThreads = limit, 1
+	// Three static rows, four SLA rows and the guaranteed failure alert.
+	// Only the ninth row, the root _error command, needs a free slot.
+	count := 8
+	want := "root 2016-01-03T00:00:00+00:00 +job^sla+mark\n"
+	if limit == 9 {
+		count++
+		want += "SLA violation\n"
+	}
 	out := filepath.Join(t.TempDir(), "result")
 	withStore(t, settings, func(f fixture) {
 		f.push(t, "demo", "one&schedule_from=2016-01-03T00:00:00Z", fmt.Sprintf(`schedule: {daily>: '07:00:00'}
@@ -41,12 +58,16 @@ _error: {sh>: 'echo "${error.message}" >> "%s"'}
 			t.Fatalf("deadline %v not based on delayed run %v", due, at)
 		}
 		rows := f.taskRows(t, "1")
-		if len(rows) != 9 || rows[2].State != "success" || rows[3].FullName != "+job^sla^alert" || rows[3].State != "success" ||
+		if len(rows) != count || rows[2].State != "success" || rows[3].FullName != "+job^sla^alert" || rows[3].State != "success" ||
 			rows[4].FullName != "+job^sla^fail" || rows[4].State != "error" || rows[5].FullName != "+job^sla" ||
-			*rows[6].ParentID != rows[5].ID || rows[7].FullName != "+job^failure-alert" || rows[8].FullName != "+job^error" {
+			*rows[6].ParentID != rows[5].ID || rows[7].FullName != "+job^failure-alert" || rows[7].State != "success" ||
+			count == 9 && (rows[8].FullName != "+job^error" || rows[8].State != "success") {
 			t.Fatalf("missing or misordered monitor tasks: %+v", rows)
 		}
-		for _, i := range []int{3, 4, 5, 7, 8} {
+		for i := 3; i < count; i++ {
+			if i == 6 { // +mark belongs to ^sla
+				continue
+			}
 			if *rows[i].ParentID != rows[0].ID || len(rows[i].Upstreams) != 0 {
 				t.Fatal("alert or handler gated by ordinary work", rows[i])
 			}
@@ -60,10 +81,21 @@ _error: {sh>: 'echo "${error.message}" >> "%s"'}
 		}
 	})
 	withStore(t, settings, func(f fixture) {
-		if len(f.attempts(t)) != 3 || len(f.taskRows(t, "1")) != 9 {
+		if len(f.attempts(t)) != 3 || len(f.taskRows(t, "1")) != count {
 			t.Fatal("monitor graph changed on recovery")
 		}
-		checkEffects(t, out, "root 2016-01-03T00:00:00+00:00 +job^sla+mark\nSLA violation\n")
+		checkEffects(t, out, want)
+	})
+	// Restart just after the monitor is committed, before dispatch. Its
+	// rows must still count exactly once when deciding to admit _error.
+	cut := forkHistory(t, settings, func(c change) bool { return c.Task != nil && c.Task.Event.State == "sla" })
+	withStore(t, cut, func(f fixture) {
+		f.s.workers.Wait()
+		rows := f.taskRows(t, "1")
+		if len(rows) != count || rows[7].FullName != "+job^failure-alert" || rows[7].State != "success" {
+			t.Fatalf("changed handler budget after restart: %+v", rows)
+		}
+		checkEffects(t, out, want+want)
 	})
 }
 

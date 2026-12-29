@@ -30,6 +30,26 @@ func (r Retry) Delay(count int) time.Duration {
 	return time.Duration(seconds) * time.Second
 }
 
+// Only an operator invocation can fill a missing limit from an ancestor.
+// That inherited policy must not also retry a failed check or generated tree.
+func (t *Task) retryPolicy(value any) error {
+	if policy, ok := value.(*config.Object); ok && !policy.Has("limit") && t.Local != nil {
+		for p := t.parent; p != nil; p = p.parent {
+			if p.Export == nil || !p.Export.Has("_retry") {
+				continue
+			}
+			if base, ok := p.Export.Get("_retry").(*config.Object); ok {
+				_, err := parseRetry(config.Merge(base, policy), true)
+				return err
+			}
+			break
+		}
+	}
+	var err error
+	t.Retry, err = parseRetry(value, true)
+	return err
+}
+
 func ParseRetry(value any) (Retry, error) {
 	return parseRetry(value, false)
 }

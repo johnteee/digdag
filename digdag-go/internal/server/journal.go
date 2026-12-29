@@ -69,7 +69,7 @@ func (j *journal) commit(c change) error {
 	return nil
 }
 
-func (s *server) openStore(dir string, db, paramDB map[string]string) error {
+func (s *server) openStore(dir string, db, paramDB map[string]string, existingOnly bool) error {
 	var err error
 	j := &s.journal
 	switch db["type"] {
@@ -77,7 +77,13 @@ func (s *server) openStore(dir string, db, paramDB map[string]string) error {
 		if dir != "" {
 			return errors.New("database.type conflicts with --database")
 		}
-		j.store, err = openPostgres(db)
+		mode := postgresPrimary
+		if s.settings.Standby {
+			mode = postgresStandby
+		} else if existingOnly {
+			mode = postgresExisting
+		}
+		j.store, err = openPostgres(s.ctx, db, s.settings.Services.Database, mode)
 	case "", "memory":
 		for k := range db {
 			if k != "type" {
@@ -114,6 +120,19 @@ func (s *server) openStore(dir string, db, paramDB map[string]string) error {
 		if h.MaxCallContent != config.DefaultHTTPSettings().MaxCallContent {
 			options = append(options, h.MaxCallContent)
 		}
+		// A queued definition must not silently gain new network authority
+		// at restart. An absent policy preserves the pre-allowlist fingerprint.
+		if h.Origins != nil {
+			options = append(options, h.Origins)
+		}
+		if h.Proxy != "" {
+			options = append(options, struct {
+				HTTPProxy   string
+				ProxyCalls  bool `json:",omitempty"` // preserve GO-93 proxy fingerprints
+				ProxyTLS    bool `json:",omitempty"` // preserve plaintext CONNECT fingerprints
+				ProxyPublic bool `json:",omitempty"` // preserve private proxy fingerprints
+			}{h.Proxy, h.ProxyCalls, h.ProxyTLS, h.ProxyPublic})
+		}
 	}
 	if paramDB != nil {
 		identity := maps.Clone(paramDB)
@@ -129,6 +148,28 @@ func (s *server) openStore(dir string, db, paramDB map[string]string) error {
 		if len(identity) != 0 {
 			options = append(options, struct{ Mail map[string]string }{identity})
 		}
+	}
+	// Never let a pending task inherit expanded network authority. Preserve
+	// the old digest when there are no grants. A notification can switch
+	// between two allowed relays without changing the list itself.
+	access := s.settings.Services
+	if len(access.PG)+len(access.Mail)+len(access.Database)+len(access.PostgresParams)+len(access.RedisParams)+len(access.Notification) != 0 {
+		options = append(options, access)
+		if n := s.timeouts.notify; n != nil && n.mail != nil && !loopback(n.mail.smtp.host) {
+			options = append(options, n.mail.smtp.address, n.mail.smtp.ssl)
+		}
+	}
+	if s.settings.S3Wait != "" || s.settings.GCSWait != "" {
+		options = append(options, struct{ S3Wait, GCSWait string }{s.settings.S3Wait, s.settings.GCSWait})
+	}
+	if s.settings.BQ != "" {
+		options = append(options, struct{ BQ string }{s.settings.BQ})
+	}
+	if len(s.settings.BQActions) != 0 {
+		options = append(options, struct{ BQActions map[string]bool }{s.settings.BQActions})
+	}
+	if s.logOrigin != "" {
+		options = append(options, struct{ LogOrigin, Bucket, Path string }{s.logOrigin, s.logBucket, s.logPath})
 	}
 	opts, err := json.Marshal(options)
 	if err != nil {
@@ -157,7 +198,7 @@ func (s *server) openStore(dir string, db, paramDB map[string]string) error {
 	for _, a := range s.attempts {
 		if !a.info.Done && a.changedSettings {
 			j.store.Close()
-			return errors.New("unfinished attempts require the original server parameters, eval.extended-syntax, executor.task_max_run, executor.attempt_max_run, config.http, config.http_call, config.mail, param_server and pg> result limits")
+			return errors.New("unfinished attempts require the original server parameters, eval.extended-syntax, executor.task_max_run, executor.attempt_max_run, config.http, config.http_call, config.mail, param_server, service endpoint policy and pg> result limits")
 		}
 	}
 	return nil

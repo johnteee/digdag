@@ -76,14 +76,23 @@ func (a *Attempt) FinishInterrupted(at time.Time) {
 			slices.ContainsFunc(r.Upstreams, func(id string) bool { return !success[id] })) {
 			continue // downstream of a canceled task: flagged but never runnable
 		}
-		if r.State == "running" {
+		unknown := false
+		if bqJobOperator(r.task.Operator) {
+			// Stopping a local poll does not cancel the remote job.
+			p := r.StateParams.PollState
+			unknown = p != nil && !p.Job.Failed && (r.State == "running" ||
+				p.Job.Submitted && (r.State == "queued" || r.State == "retry_waiting"))
+		} else if r.State == "running" {
 			switch r.task.Operator {
-			case "sh", "py", "rb", "notify", "http", "http_call", "param_set", "param_get", "pg", "mail":
-				a.unknown = true
-				r.Error = &config.Object{}
-				r.Error.Set("code", "OUTCOME_UNKNOWN")
-				r.Error.Set("message", ErrUnknown.Error())
+			case "sh", "py", "rb", "notify", "http", "http_call", "param_set", "param_get", "pg", "mail", "embulk", "bq_ddl":
+				unknown = true
 			}
+		}
+		if unknown {
+			a.unknown = true
+			r.Error = &config.Object{}
+			r.Error.Set("code", "OUTCOME_UNKNOWN")
+			r.Error.Set("message", ErrUnknown.Error())
 		}
 		r.State, r.UpdatedAt, r.RetryAt = "canceled", at, nil
 	}

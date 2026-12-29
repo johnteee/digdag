@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/lib/pq"
+	"github.com/treasure-data/digdag/digdag-go/internal/config"
+	"github.com/treasure-data/digdag/digdag-go/internal/run"
 )
 
 // All statements, including the lock acquisition, use this exact session.
@@ -24,33 +26,30 @@ type postgres struct {
 
 // The journal, parameter service and pg> share connection safeguards only.
 // Only a workflow query uses the application schema search path.
-func postgresOptions(db map[string]string, prefix string) (string, time.Duration, error) {
+func postgresSettings(db map[string]string, prefix string, allowed config.Endpoints) (string, map[string]int, error) {
 	for key, value := range db {
 		switch key {
 		case "type", "host", "port", "database", "user", "password", "loginTimeout", "socketTimeout",
 			"ssl", "sslfactory", "sslmode", "sslrootcert", "sslcert", "sslkey":
 		case "migrate":
 			if prefix != "database" {
-				return "", 0, fmt.Errorf("unsupported %s.migrate", prefix)
+				return "", nil, fmt.Errorf("unsupported %s.migrate", prefix)
 			}
 		default:
-			return "", 0, fmt.Errorf("unsupported %s.%s", prefix, key)
+			return "", nil, fmt.Errorf("unsupported %s.%s", prefix, key)
 		}
 		if strings.IndexByte(value, 0) >= 0 {
-			return "", 0, fmt.Errorf("invalid %s.%s", prefix, key)
+			return "", nil, fmt.Errorf("invalid %s.%s", prefix, key)
 		}
 	}
 	for _, key := range []string{"host", "database", "user"} {
 		if db[key] == "" {
-			return "", 0, fmt.Errorf("%s.%s is required", prefix, key)
+			return "", nil, fmt.Errorf("%s.%s is required", prefix, key)
 		}
-	}
-	if !loopback(db["host"]) && db["host"] != "localhost" {
-		return "", 0, fmt.Errorf("%s.host must be loopback or localhost", prefix)
 	}
 	for _, key := range []string{"ssl", "migrate"} {
 		if v, ok := db[key]; ok && v != "true" && v != "false" {
-			return "", 0, fmt.Errorf("%s.%s expects true or false", prefix, key)
+			return "", nil, fmt.Errorf("%s.%s expects true or false", prefix, key)
 		}
 	}
 	numbers := map[string]int{"port": 5432, "loginTimeout": 30, "socketTimeout": 1800}
@@ -58,55 +57,92 @@ func postgresOptions(db map[string]string, prefix string) (string, time.Duration
 		if raw, ok := db[key]; ok {
 			n, err := strconv.ParseInt(raw, 10, 32)
 			if err != nil || n <= 0 || key == "port" && n > 65535 {
-				return "", 0, fmt.Errorf("invalid %s.%s", prefix, key)
+				return "", nil, fmt.Errorf("invalid %s.%s", prefix, key)
 			}
 			numbers[key] = int(n)
+		}
+	}
+	remote := !loopback(db["host"]) && db["host"] != "localhost"
+	if remote {
+		if !allowed.Allows(db["host"], strconv.Itoa(numbers["port"])) {
+			return "", nil, fmt.Errorf("%s.host must be loopback or localhost, or an explicitly allowed endpoint", prefix)
+		}
+		if db["ssl"] != "true" {
+			return "", nil, fmt.Errorf("remote %s requires ssl=true", prefix)
 		}
 	}
 	mode := "disable"
 	if db["ssl"] != "true" {
 		for k := range db {
 			if k != "ssl" && strings.HasPrefix(k, "ssl") && !(k == "sslmode" && db[k] == "disable") {
-				return "", 0, fmt.Errorf("%s.%s requires %s.ssl=true", prefix, k, prefix)
+				return "", nil, fmt.Errorf("%s.%s requires %s.ssl=true", prefix, k, prefix)
 			}
 		}
 	} else {
 		switch db["sslfactory"] {
-		case "", "org.postgresql.ssl.NonValidatingFactory":
+		case "":
+			mode = "require"
+			if remote {
+				mode = "verify-full"
+			}
+		case "org.postgresql.ssl.NonValidatingFactory":
+			if remote {
+				return "", nil, fmt.Errorf("remote %s does not allow a non-verifying sslfactory", prefix)
+			}
 			mode = "require"
 		case "org.postgresql.ssl.LibPQFactory":
 			mode = "verify-full"
 		default:
-			return "", 0, fmt.Errorf("unsupported %s.sslfactory", prefix)
+			return "", nil, fmt.Errorf("unsupported %s.sslfactory", prefix)
 		}
 		if m, ok := db["sslmode"]; ok {
 			mode = m
 		}
+		if remote && mode != "verify-full" {
+			return "", nil, fmt.Errorf("remote %s requires sslmode=verify-full", prefix)
+		}
 		switch mode {
 		case "require":
 			if db["sslrootcert"] != "" {
-				return "", 0, fmt.Errorf("%s.sslrootcert requires verify-ca or verify-full", prefix)
+				return "", nil, fmt.Errorf("%s.sslrootcert requires verify-ca or verify-full", prefix)
 			}
 		case "verify-ca", "verify-full":
-			if db["sslrootcert"] == "" {
-				return "", 0, fmt.Errorf("%s.sslrootcert is required for verification", prefix)
+			if root, set := db["sslrootcert"]; root == "" && (!remote || set) {
+				return "", nil, fmt.Errorf("%s.sslrootcert is required for verification", prefix)
 			}
 		default:
-			return "", 0, fmt.Errorf("unsupported %s.sslmode: use require, verify-ca or verify-full", prefix)
+			return "", nil, fmt.Errorf("unsupported %s.sslmode: use require, verify-ca or verify-full", prefix)
 		}
 		if (db["sslcert"] != "") != (db["sslkey"] != "") {
-			return "", 0, fmt.Errorf("set %s.sslcert and %s.sslkey together", prefix, prefix)
+			return "", nil, fmt.Errorf("set %s.sslcert and %s.sslkey together", prefix, prefix)
 		}
-		// lib/pq silently ignores a missing client certificate and otherwise
-		// looks in the OS account's home, even with an isolated HOME.
-		if db["sslcert"] != "" {
-			if fi, err := os.Stat(db["sslcert"]); err != nil || !fi.Mode().IsRegular() {
-				return "", 0, fmt.Errorf("invalid %s.sslcert", prefix)
-			}
-		} else if u, err := user.Current(); err == nil {
-			if _, err := os.Stat(filepath.Join(u.HomeDir, ".postgresql", "postgresql.crt")); !errors.Is(err, os.ErrNotExist) {
-				return "", 0, fmt.Errorf("set %s.sslcert and %s.sslkey explicitly; implicit PostgreSQL client certificates are unsupported", prefix, prefix)
-			}
+	}
+	return mode, numbers, nil
+}
+
+// lib/pq silently ignores a missing client certificate and otherwise looks
+// in the OS account's home, even with an isolated HOME.
+func checkPGCertificate(cert, prefix string) error {
+	if cert != "" {
+		if fi, err := os.Stat(cert); err != nil || !fi.Mode().IsRegular() {
+			return fmt.Errorf("invalid %s.sslcert", prefix)
+		}
+	} else if u, err := user.Current(); err == nil {
+		if _, err := os.Stat(filepath.Join(u.HomeDir, ".postgresql", "postgresql.crt")); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("set %s.sslcert and %s.sslkey explicitly; implicit PostgreSQL client certificates are unsupported", prefix, prefix)
+		}
+	}
+	return nil
+}
+
+func postgresOptions(db map[string]string, prefix string, allowed config.Endpoints) (string, time.Duration, error) {
+	mode, numbers, err := postgresSettings(db, prefix, allowed)
+	if err != nil {
+		return "", 0, err
+	}
+	if db["ssl"] == "true" {
+		if err := checkPGCertificate(db["sslcert"], prefix); err != nil {
+			return "", 0, err
 		}
 	}
 	// lib/pq imports ambient PG* settings, including options and certificate
@@ -149,39 +185,97 @@ func postgresOptions(db map[string]string, prefix string) (string, time.Duration
 	return dsn.String(), time.Duration(numbers["socketTimeout"]) * time.Second, nil
 }
 
-func openPostgres(db map[string]string) (storage, error) {
-	dsn, timeout, err := postgresOptions(db, "database")
+func newPGConnector(db map[string]string, prefix string, allowed config.Endpoints) (*paramConnector, error) {
+	dsn, timeout, err := postgresOptions(db, prefix, allowed)
 	if err != nil {
 		return nil, err
 	}
-	connector, err := pq.NewConnector(dsn)
+	c, err := pq.NewConnector(dsn)
 	if err != nil {
 		return nil, errors.New("invalid PostgreSQL connection settings")
 	}
+	return &paramConnector{Connector: *c, timeout: timeout, history: prefix == "database", tls: db["ssl"] == "true", cert: db["sslcert"]}, nil
+}
+
+type postgresMode uint8
+
+const (
+	postgresPrimary  postgresMode = iota
+	postgresExisting              // scheduler checking a previously published definition
+	postgresStandby
+)
+
+func openPostgres(ctx context.Context, db map[string]string, allowed config.Endpoints, mode postgresMode) (storage, error) {
+	connector, err := newPGConnector(db, "database", allowed)
+	if err != nil {
+		return nil, err
+	}
+	timeout := connector.timeout
 	pool := sql.OpenDB(connector)
 	pool.SetMaxIdleConns(0)
 	defer pool.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	conn, err := pool.Conn(ctx)
+	login, cancel := context.WithTimeout(ctx, timeout)
+	conn, err := pool.Conn(login)
+	cancel()
 	if err != nil {
 		return nil, errors.New("PostgreSQL connection failed; check database settings, credentials and TLS")
 	}
 	p := &postgres{conn, timeout}
-	if err := p.initialize(ctx, db["migrate"] != "false"); err != nil {
+	if err := p.lock(ctx, mode == postgresStandby); err != nil {
 		p.Close()
+		return nil, err
+	}
+	initCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if err := p.initialize(initCtx, mode == postgresPrimary && db["migrate"] != "false"); err != nil {
+		p.Close()
+		if mode == postgresStandby && errors.Is(err, errPostgresUninitialized) {
+			return nil, errors.New("server.standby requires an initialized Go PostgreSQL database")
+		}
 		return nil, err
 	}
 	return p, nil
 }
 
+// Only a definite "busy" permits another try, on this same connection.
+// Each round trip has a deadline; a healthy owner can keep the lock indefinitely.
+func (p *postgres) lock(ctx context.Context, standby bool) error {
+	var tick *time.Ticker
+	for {
+		probe, cancel := context.WithTimeout(ctx, min(p.timeout, 5*time.Second))
+		var owner bool
+		err := p.conn.QueryRowContext(probe, `SELECT pg_try_advisory_lock(1684629351,1)`).Scan(&owner)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return errors.New("cannot check PostgreSQL writer lock")
+		}
+		if owner {
+			return nil
+		}
+		if !standby {
+			return errors.New("cannot lock PostgreSQL database; use one server per store")
+		}
+		if tick == nil {
+			run.Logf(run.LogInfo, "Standby waiting for PostgreSQL writer lock")
+			tick = time.NewTicker(time.Second)
+			defer tick.Stop()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+	}
+}
+
+var errPostgresUninitialized = errors.New("database.migrate=false: Go database is not initialized")
+
 // Separate, versioned Go data only. Do not create even an empty schema
 // beside Java tables, or bootstrap a new log when a marker is missing.
 func (p *postgres) initialize(ctx context.Context, create bool) error {
-	var owner bool
-	if err := p.conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock(1684629351,1)`).Scan(&owner); err != nil || !owner {
-		return errors.New("cannot lock PostgreSQL database; use one server per store")
-	}
 	var exists, foreign bool
 	err := p.conn.QueryRowContext(ctx, `SELECT to_regnamespace('digdag_go') IS NOT NULL,
 		EXISTS (SELECT FROM pg_namespace WHERE nspname !~ '^pg_' AND nspname NOT IN ('information_schema','public','digdag_go'))
@@ -197,7 +291,7 @@ func (p *postgres) initialize(ctx context.Context, create bool) error {
 		return nil
 	}
 	if !create {
-		return errors.New("database.migrate=false: Go database is not initialized")
+		return errPostgresUninitialized
 	}
 	// One simple-query message is a single PostgreSQL transaction.
 	_, err = p.conn.ExecContext(ctx, `CREATE SCHEMA digdag_go;

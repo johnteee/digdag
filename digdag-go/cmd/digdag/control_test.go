@@ -120,6 +120,141 @@ func TestCallPathAndRecursionLimits(t *testing.T) {
 	expectMissing(t, "wrong")
 }
 
+// Java counts the root failure-alert row against later _error generation.
+// At limit 3 the alert takes a slot, so the handler must not run; at 4 it must.
+func TestFailureAlertChargesErrorHandler(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", "+bad: {fail>: boom}\n_error: {sh>: 'echo err >> trace'}\n")
+	invoke(t, "Too many tasks", "job", "-Xexecutor.task_max_run=3")
+	expectMissing(t, "trace")
+	invoke(t, "boom", "job", "-Xexecutor.task_max_run=4")
+	expectFile(t, "trace", "err\n")
+}
+
+func TestDisabledTasksAndSavedNames(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+off:
+  _disable: " TRUE "
+  _after: [+missing]
+  _background: true
+  _error: {unknown>: ignored}
+  +hidden: {sh>: touch wrong}
++choose:
+  if>: true
+  _do: {_disable: 1, unknown>: ignored}
+  _check: {_disable: true, fail>: ignored}
++loop:
+  loop>: 2
+  _do: {_disable: true, sh>: touch wrong}
++last: {_disable: false, sh>: 'echo "${_disable}" >> trace'}
+`)
+	if out := localOutput(t, "check"); !strings.Contains(out, "job (5 tasks)") {
+		t.Fatal(out)
+	}
+	invoke(t, "doesn't match", "job", "--goal", "+hidden")
+	invoke(t, "", "job", "-t", "2016-01-01")
+	expectFile(t, "trace", "false\n")
+	expectMissing(t, "wrong")
+	// A disabled group was a successful prerequisite, not a missing task.
+	write(t, "job.dig", "+off: {sh>: echo enabled >> trace}\n")
+	invoke(t, "", "job")
+	expectFile(t, "trace", "false\n")
+	invoke(t, "", "job", "--rerun")
+	expectFile(t, "trace", "false\nenabled\n")
+}
+
+func TestExportedHookScopeAndResume(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `_export:
+  _check: {sh>: 'echo ${missing} >> trace'}
+  _error: {sh>: 'echo ${missing} >> trace'}
++work:
+  _export:
+    _retry: 1
+    _check:
+      +first: {sh>: printf A >> trace}
+  _check:
+    +second: {sh>: printf B >> trace}
+  sh>: printf '${_retry}-${typeof _check}-${typeof _error}:' >> trace
++clear:
+  _export: {_check: {fail>: wrong}}
+  _check: null
+  sh>: printf C >> trace
++end: {sh>: printf Z >> trace}
+`)
+	out := localOutput(t, "run", "job", "-dE", "--no-save")
+	if !strings.Contains(out, `task_name: "+job+work^check+second"`) || strings.Contains(out, "${missing}") {
+		t.Fatal(out)
+	}
+	expectMissing(t, "trace")
+	invoke(t, "", "job")
+	invoke(t, "", "job")
+	expectFile(t, "trace", "1-undefined-undefined:ABCZ")
+	invoke(t, "", "job", "--start", "+end")
+	expectFile(t, "trace", "1-undefined-undefined:ABCZABZ")
+}
+
+func TestExportedRetryBoundaries(t *testing.T) {
+	for _, tc := range []struct{ name, flow, trace string }{
+		{"owner and child", `+g:
+  _export: {_retry: 1, _error: {+one: {sh>: printf A >> trace}}}
+  _error: {+two: {sh>: printf B >> trace}}
+  +x: {sh>: printf X >> trace; exit 7}`, "XXXXAB"},
+		{"local group override", `+g:
+  _export: {_retry: {limit: 1}}
+  _retry: 0
+  +x: {_retry: {interval: 0}, sh>: printf X >> trace; exit 7}`, "XX"},
+		{"nested groups", `+g:
+  _export: {_retry: 1}
+  +h:
+    _retry: 1
+    +x: {sh>: printf X >> trace; exit 7}`, "XXXXXX"},
+		{"generated check", `+x:
+  _export: {_retry: 1, _check: {sh>: printf C >> trace; exit 7}}
+  sh>: printf X >> trace`, "XCCXCC"},
+		{"local override", `+x:
+  _export: {_retry: 2, _error: {sh>: touch wrong}}
+  _retry: 0
+  _error: {sh>: printf E >> trace}
+  sh>: printf X >> trace; exit 7`, "XE"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(project(t))
+			write(t, "job.dig", tc.flow+"\n+after: {sh>: touch wrong}\n")
+			invoke(t, "code 7", "job", "--no-save")
+			expectFile(t, "trace", tc.trace)
+			expectMissing(t, "wrong")
+		})
+	}
+}
+
+func TestNullDisableReachesExportedErrorHandler(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+x:
+  _disable: null
+  sh>: touch wrong
+  _export:
+    _error: {sh>: 'echo "${error.message}" >> trace'}
+`)
+	invoke(t, "required but null", "job", "--no-save")
+	expectFile(t, "trace", "Parameter '_disable' is required but null (config)\n")
+	expectMissing(t, "wrong")
+}
+
+func TestParametersCannotSupplyTaskControls(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", "+x: {if>: true, _do: {sh>: touch wrong}}\n")
+	for _, key := range []string{"_check", "_error", "_retry"} {
+		invoke(t, "unsupported execution parameter", "job", "-p", key+"=1", "--no-save")
+		write(t, "data.yml", "axes: {"+key+": [{sh>: touch wrong}]}\n")
+		write(t, "loop.dig", "+each: {for_each>: '${axes}', _do: {sh>: touch wrong}}\n")
+		invoke(t, "unsupported execution parameter", "loop", "-P", "data.yml", "--no-save")
+	}
+	write(t, "data.yml", "_do: {_disable: true}\n")
+	invoke(t, "must be declared on the task", "job", "-P", "data.yml", "--no-save")
+	expectMissing(t, "wrong")
+}
+
 func TestErrorHooksWaitForChecksAndStores(t *testing.T) {
 	pythonProject(t)
 	write(t, "job.dig", `_error: {sh>: 'echo "$task_name $v ${error.message}" >> trace'}

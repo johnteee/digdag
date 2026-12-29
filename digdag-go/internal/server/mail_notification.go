@@ -49,13 +49,13 @@ func mailNotificationKey(name string) bool {
 
 // Unlike mail>, this sender never consults project credentials, task fields,
 // config.mail.* or a task workspace. A message cannot choose its destination.
-func newMailNotifier(values map[string]string, extended bool) (*mailNotifier, error) {
+func newMailNotifier(values map[string]string, extended bool, allowed config.Endpoints) (*mailNotifier, error) {
 	for _, key := range []string{"from", "to", "host", "port"} {
 		if _, ok := values[key]; !ok {
 			return nil, fmt.Errorf("notification.mail.%s is required", key)
 		}
 	}
-	smtp, err := parseSMTP(values)
+	smtp, err := parseSMTP(values, allowed)
 	if err != nil {
 		return nil, fmt.Errorf("notification.mail: %w", err)
 	}
@@ -81,37 +81,39 @@ func newMailNotifier(values map[string]string, extended bool) (*mailNotifier, er
 	if err := m.message.prepareHeaders(headers, nil); err != nil {
 		return nil, fmt.Errorf("notification.mail: %w", err)
 	}
-	if path, ok := values["body_template_file"]; ok {
-		const invalid = "notification.mail.body_template_file requires a readable regular UTF-8 file"
-		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-		if err != nil {
-			return nil, errors.New(invalid)
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil || !info.Mode().IsRegular() {
-			return nil, errors.New(invalid)
-		}
-		data, err := io.ReadAll(f)
-		if err != nil || !utf8.Valid(data) {
-			return nil, errors.New(invalid)
-		}
-		m.template = string(data)
-		// MailNotificationSender.selfCheck renders once at startup without
-		// connecting. Use the same notification fields as a real task.
-		sample := attempt{def: &definition{Revision: "revision"}}
-		sample.def.flow.Location = time.UTC
-		sample.info.Project, sample.info.Workflow = ref{"2", "project"}, ref{"5", "workflow"}
-		sample.info.ID, sample.info.SessionID = "3", "4"
-		sample.info.SessionUUID, sample.info.SessionTime = uuid(), now().Format(stamp)
-		event := sample.notification("task", "message")
-		event.fields.Set("site_id", 1)
-		event.fields.Set("timezone", "Z")
-		if _, err := m.render(context.Background(), event); err != nil {
-			return nil, errors.New("notification.mail.body_template_file failed template evaluation")
-		}
-	}
 	return m, nil
+}
+
+func (m *mailNotifier) loadTemplate(path string) error {
+	const invalid = "notification.mail.body_template_file requires a readable regular UTF-8 file"
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return errors.New(invalid)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return errors.New(invalid)
+	}
+	data, err := io.ReadAll(f)
+	if err != nil || !utf8.Valid(data) {
+		return errors.New(invalid)
+	}
+	m.template = string(data)
+	// MailNotificationSender.selfCheck renders once at startup without
+	// connecting. Use the same notification fields as a real task.
+	sample := attempt{def: &definition{Revision: "revision"}}
+	sample.def.flow.Location = time.UTC
+	sample.info.Project, sample.info.Workflow = ref{"2", "project"}, ref{"5", "workflow"}
+	sample.info.ID, sample.info.SessionID = "3", "4"
+	sample.info.SessionUUID, sample.info.SessionTime = uuid(), now().Format(stamp)
+	event := sample.notification("task", "message")
+	event.fields.Set("site_id", 1)
+	event.fields.Set("timezone", "Z")
+	if _, err := m.render(context.Background(), event); err != nil {
+		return errors.New("notification.mail.body_template_file failed template evaluation")
+	}
+	return nil
 }
 
 func (m *mailNotifier) render(ctx context.Context, event notification) (string, error) {

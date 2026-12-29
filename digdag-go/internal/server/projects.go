@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -54,6 +53,7 @@ type revision struct {
 	data        []byte
 	defaults    *config.Object
 	flows       []*definition
+	strictZones bool
 }
 
 type definition struct {
@@ -83,7 +83,7 @@ func (p *project) info() projectInfo {
 func (s *server) liveProject(key string) (*project, error) {
 	p := get(s.projects, key)
 	if p == nil {
-		return nil, missing("project")
+		return nil, missing("project id=" + key)
 	}
 	return p.ensureNotDeleted()
 }
@@ -125,9 +125,9 @@ func (s *server) removeProject(p *project, at time.Time) {
 }
 
 func (s *server) upload(req *http.Request) (any, error) {
-	q, err := url.ParseQuery(req.URL.RawQuery)
+	q, err := lookupQuery(req)
 	if err != nil {
-		return nil, errors.New("invalid upload query")
+		return nil, err
 	}
 	name, label := q.Get("project"), q.Get("revision")
 	if !workflow.ValidProjectName(name) || !workflow.ValidIdentifier(label) {
@@ -144,7 +144,11 @@ func (s *server) upload(req *http.Request) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	dir, err := workspace(data)
+	limit := s.archiveLimit()
+	if int64(len(data)) > limit {
+		return nil, errArchiveLimit
+	}
+	dir, err := workspaceLimit(data, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -159,9 +163,23 @@ func (s *server) upload(req *http.Request) (any, error) {
 	if err := options.validate(flows); err != nil {
 		return nil, err
 	}
+	record := &published{Project: name, Revision: label, Created: now(), Archive: data, StrictZones: true}
+	if s.archiveStore != nil {
+		record.ArchiveType = s.archiveKind
+		record.ArchivePath = archiveObjectKey(s.archivePath, name, label)
+		sum := md5.Sum(data) // Same digest the revision API already reports.
+		record.ArchiveMD5 = sum[:]
+		if err := s.archiveStore.put(record.ArchivePath, data); err != nil {
+			// A valid project can fail at storage. The object may already
+			// exist, but no revision has been published.
+			return nil, &apiError{http.StatusInternalServerError, "Failed to upload archive to remote storage"}
+		}
+		// History keeps the object key and digest. The bytes stay in memory
+		// for this process and are fetched again after a restart.
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p, err := s.publish(&published{Project: name, Revision: label, Created: now(), Archive: data}, flows, options)
+	p, err := s.publish(record, flows, options)
 	if err != nil {
 		return nil, err
 	}
@@ -185,7 +203,13 @@ func (s *server) publish(v *published, flows []workflow.Workflow, options public
 				v.Schedules = append(v.Schedules, *row.cursor())
 			}
 		}
-		if err := s.journal.commit(change{Revision: v}); err != nil {
+		record := v
+		if v.ArchiveType != "" {
+			copied := *v
+			copied.Archive = nil
+			record = &copied
+		}
+		if err := s.journal.commit(change{Revision: record}); err != nil {
 			return nil, err
 		}
 	}
@@ -203,12 +227,15 @@ func (s *server) addRevision(v *published, flows []workflow.Workflow) (*project,
 		return nil, nil, &apiError{409, fmt.Sprintf("Resource already exists: revision=%s in project id=%s", label, p.ID)}
 	}
 	s.revisionCount++
-	r := &revision{Revision: label, CreatedAt: v.Created, ArchiveType: "none", ordinal: s.revisionCount}
+	r := &revision{Revision: label, CreatedAt: v.Created, ArchiveType: "none", ordinal: s.revisionCount, strictZones: v.StrictZones}
 	if v.Local != nil {
 		r.defaults = v.Local.Defaults
 	} else {
 		sum := md5.Sum(v.Archive) // Digest of the original gzip bytes, not an authenticator.
 		r.ArchiveType, r.ArchiveMD5, r.data = "db", sum[:], v.Archive
+		if v.ArchiveType != "" {
+			r.ArchiveType = v.ArchiveType
+		}
 	}
 	for _, flow := range flows {
 		d := &definition{ref: ref{nextID(len(s.definitions)), flow.Name}, Project: p.ref, Revision: label, Timezone: flow.Location.String(), Config: flow.Config, flow: flow, archive: r}
@@ -251,12 +278,12 @@ func (s *server) projectInfo(r *http.Request) (any, error) {
 	return p.info(), nil
 }
 func (s *server) revisions(key string, q url.Values) (any, error) {
-	p, err := s.liveProject(key)
+	// The deprecated cursor is site-wide, not the position in p.revisions.
+	last, err := queryNumber(q, "last_id", 32, s.revisionCount+1)
 	if err != nil {
 		return nil, err
 	}
-	// The deprecated cursor is site-wide, not the position in p.revisions.
-	last, err := queryNumber(q, "last_id", 32, s.revisionCount+1)
+	p, err := s.liveProject(key)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +319,8 @@ func (s *server) resolve(key string, q url.Values) (*revision, error) {
 	}
 	rev := p.selectedRevision(q)
 	if rev == nil {
-		return nil, missing("revision")
+		name := q.Get("revision")
+		return nil, missing(fmt.Sprintf("revision name=%s in project id=%s", name, p.ID))
 	}
 	return rev, nil
 }
@@ -386,6 +414,13 @@ func (s *server) namedProject(r *http.Request) (any, error) {
 	return p.info(), nil
 }
 
+// Only a literal semicolon starts a JAX-RS matrix parameter.
+func pathSegment(raw string) string {
+	value, _, _ := strings.Cut(raw, ";")
+	decoded, _ := url.PathUnescape(value) // EscapedPath always returns valid escapes.
+	return decoded
+}
+
 // The path form and both legacy query forms return one definition, never
 // a collection. Bind the path before validating required query parameters.
 func (s *server) namedWorkflow(r *http.Request) (any, error) {
@@ -394,37 +429,21 @@ func (s *server) namedWorkflow(r *http.Request) (any, error) {
 		return nil, err
 	}
 	key, name := r.PathValue("id"), r.PathValue("name")
-	if !utf8.ValidString(key) || !utf8.ValidString(name) {
+	if !utf8.ValidString(name) {
 		return nil, &apiError{Status: 400}
 	}
-	var pid int64
-	if key != "" {
-		// Bind a single name segment, ignoring one trailing slash and
-		// matrix parameters. Decoded path values lose the distinction
-		// between these delimiters and the data bytes %2F and %3B.
-		if strings.Contains(key, ";") || strings.ContainsAny(name, ";/") {
-			parts := strings.SplitN(strings.TrimSuffix(r.URL.EscapedPath(), "/"), "/", 7)
-			if len(parts) > 6 { // /api/projects/{id}/workflows/{name}
-				return nil, &apiError{Status: 404}
-			}
-			segment := func(raw string) string {
-				value, _, _ := strings.Cut(raw, ";")
-				decoded, _ := url.PathUnescape(value) // EscapedPath always returns valid escapes.
-				return decoded
-			}
-			key = segment(parts[3])
-			if name != "" {
-				name = segment(parts[5])
-				if name == "" {
-					return nil, &apiError{Status: 404}
-				}
-			}
-		}
-		pid, err = strconv.ParseInt(key, 10, 32)
-		if err != nil {
+	// Bind a single name segment. Escaped %2F and %3B are name data.
+	if strings.ContainsAny(name, ";/") {
+		parts := strings.SplitN(r.URL.EscapedPath(), "/", 7)
+		if len(parts) != 6 { // /api/projects/{id}/workflows/{name}
 			return nil, &apiError{Status: 404}
 		}
-	} else if !q.Has("project") {
+		name = pathSegment(parts[5])
+		if name == "" {
+			return nil, &apiError{Status: 404}
+		}
+	}
+	if key == "" && !q.Has("project") {
 		return nil, errors.New("project= is required")
 	}
 	if name == "" {
@@ -438,10 +457,7 @@ func (s *server) namedWorkflow(r *http.Request) (any, error) {
 	if key == "" {
 		p, err = s.projectByName(q.Get("project"))
 	} else {
-		if pid < 1 || pid > int64(len(s.projects)) {
-			return nil, missing(fmt.Sprintf("project id=%d", pid))
-		}
-		p, err = s.projects[pid-1].ensureNotDeleted()
+		p, err = s.liveProject(key)
 	}
 	if err != nil {
 		return nil, err
@@ -459,9 +475,6 @@ func (s *server) namedWorkflow(r *http.Request) (any, error) {
 
 func (s *server) listWorkflows(_ string, q url.Values) (any, error) {
 	order := q.Get("order")
-	if q.Has("order") && order != "asc" && order != "desc" {
-		return nil, errors.New("parameter 'order' must be either 'asc' or 'desc'")
-	}
 	start, err := pageOffset(q, len(s.definitions), 64, order == "desc")
 	if err != nil {
 		return nil, err
@@ -469,6 +482,9 @@ func (s *server) listWorkflows(_ string, q url.Values) (any, error) {
 	limit, err := pageSize(q, "count", 0)
 	if err != nil {
 		return nil, err
+	}
+	if q.Has("order") && order != "asc" && order != "desc" {
+		return nil, errors.New("parameter 'order' must be either 'asc' or 'desc'")
 	}
 	step := 1
 	if order == "desc" {
@@ -495,40 +511,65 @@ func (s *server) listWorkflows(_ string, q url.Values) (any, error) {
 func (s *server) definition(r *http.Request) (any, error) {
 	d := get(s.definitions, r.PathValue("id"))
 	if d == nil {
-		return nil, missing("workflow")
+		return nil, missing("workflow id=" + r.PathValue("id"))
 	}
 	return d, nil
 }
 
+// ZonedDateTime.truncatedTo truncates the wall clock, preferring the
+// original offset if the result occurs twice. Elapsed minutes can cross
+// a non-hour transition and land in the wrong hour.
+func truncateWall(t time.Time, hour int) time.Time {
+	wall := time.Date(t.Year(), t.Month(), t.Day(), hour, 0, 0, 0, time.UTC)
+	_, offset := t.Zone()
+	candidate := wall.Add(-time.Duration(offset) * time.Second).In(t.Location())
+	if _, actual := candidate.Zone(); actual == offset {
+		return candidate
+	}
+	return schedule.LocalTime(wall, t.Location())
+}
+
 func (s *server) truncateTime(r *http.Request) (any, error) {
+	q, err := lookupQuery(r)
+	if err != nil {
+		return nil, err
+	}
+	// JAX-RS binds both typed arguments before looking up the workflow.
+	mode := q.Get("mode")
+	if q.Has("mode") {
+		switch mode {
+		case "hour", "day", "schedule", "next_schedule":
+		default:
+			return nil, &apiError{Status: 404}
+		}
+	}
+	if !q.Has("session_time") {
+		return nil, errors.New("session_time= is required")
+	}
+	input, err := parseISOTime(q.Get("session_time"), workflowTime)
+	if err != nil {
+		return nil, &apiError{Status: 404}
+	}
 	d := get(s.definitions, r.PathValue("id"))
 	if d == nil {
-		return nil, missing("workflow")
+		return nil, missing("workflow id=" + r.PathValue("id"))
 	}
-	zone := d.flow.Location
-	q := r.URL.Query()
-	t, err := localOrInstant(q.Get("session_time"), zone)
-	if err != nil {
-		return nil, errors.New("invalid session_time")
-	}
-	switch strings.ToLower(q.Get("mode")) {
-	case "":
+	t := input.in(d.flow.Location)
+	switch mode {
 	case "hour":
-		t = t.Truncate(time.Second).Add(-time.Duration(t.Minute()*60+t.Second()) * time.Second)
+		t = truncateWall(t, t.Hour())
 	case "day":
-		t = schedule.LocalTime(time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC), zone)
+		t = truncateWall(t, 0)
 	case "schedule", "next_schedule":
 		cal := d.flow.Schedule
 		if cal == nil {
-			return nil, errors.New("schedule is not set to this workflow")
+			return nil, fmt.Errorf("session_time_truncate=%s is set but schedule is not set to this workflow", mode)
 		}
-		if strings.EqualFold(q.Get("mode"), "schedule") {
+		if mode == "schedule" {
 			t = cal.First(t).Time
 		} else {
 			t = cal.Next(t).Time
 		}
-	default:
-		return nil, errors.New("unsupported session time truncation")
 	}
 	return map[string]any{"project": d.Project, "revision": d.Revision, "timezone": d.Timezone, "sessionTime": t.Format(stamp)}, nil
 }

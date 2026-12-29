@@ -9,6 +9,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/treasure-data/digdag/digdag-go/internal/config"
+	"github.com/treasure-data/digdag/digdag-go/internal/run"
 	"github.com/treasure-data/digdag/digdag-go/internal/server"
 )
 
@@ -17,17 +18,36 @@ type remoteOptions struct {
 	endpoint            string
 	headers             map[string]string
 	disableVersionCheck bool
+	logs                logOptions
 }
 
-func (in *remoteOptions) addHeader(header string) error {
-	k, v, ok := strings.Cut(header, "=")
-	if !ok || k == "" {
-		return errors.New("--header expects KEY=VALUE")
+func (in *remoteOptions) addHeader(flag, value string, client bool) error {
+	var name string
+	if flag == "--basic-auth" {
+		var err error
+		value, err = config.BasicAuthorization(value)
+		if err != nil {
+			return err
+		}
+		name = "Authorization"
+	} else {
+		var ok bool
+		name, value, ok = strings.Cut(value, "=")
+		if !ok {
+			return errors.New("--header expects KEY=VALUE")
+		}
+	}
+	name, err := config.APIHeader(name, value, client)
+	if err != nil {
+		return err
 	}
 	if in.headers == nil {
 		in.headers = make(map[string]string)
 	}
-	in.headers[k] = v
+	if _, ok := in.headers[name]; ok {
+		return errors.New("can only specify each HTTP header once, including --basic-auth")
+	}
+	in.headers[name] = value
 	return nil
 }
 
@@ -71,7 +91,7 @@ func (in *remoteOptions) settings(mode string) (config.Settings, error) {
 func (in *remoteOptions) remote(action string, args []string) (err error) {
 	opts := server.Command{ProjectDir: "."}
 	var bind, port, database string
-	var memory, disableScheduler bool
+	var memory, disableScheduler, disableLocalAgent, disableExecutor bool
 	flags := map[string]*bool{}
 	values := map[string]*string{"-c": &in.ConfigPath, "--config": &in.ConfigPath}
 	serving := action == "server" || action == "scheduler"
@@ -79,7 +99,10 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 		flags["--memory"], flags["-m"] = &memory, &memory
 		values["--database"], values["-o"] = &database, &database
 		values["--task-log"], values["-O"] = &in.TaskLog, &in.TaskLog
+		values["--access-log"], values["-A"] = &in.AccessLog, &in.AccessLog
 		flags["--disable-scheduler"] = &disableScheduler
+		flags["--disable-local-agent"] = &disableLocalAgent
+		flags["--disable-executor-loop"] = &disableExecutor
 		values["--bind"], values["-b"] = &bind, &bind
 		values["--port"], values["-n"] = &port, &port
 		values["--max-task-threads"] = &in.MaxTaskThreads
@@ -96,6 +119,9 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 		flags["-v"], flags["--verbose"] = &opts.Verbose, &opts.Verbose
 	case "push":
 		values["--schedule-from"] = &opts.ScheduleFrom
+		flags["--copy-outgoing-symlinks"] = &opts.CopyOutgoingSymlinks
+	case "archive":
+		flags["--copy-outgoing-symlinks"] = &opts.CopyOutgoingSymlinks
 	case "delete":
 		flags["--force"] = &opts.Force
 	case "reschedule":
@@ -126,6 +152,10 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 		values["-i"], values["--last-id"] = &opts.LastID, &opts.LastID
 		values["-s"], values["--page-size"] = &opts.PageSize, &opts.PageSize
 	}
+	switch action {
+	case "attempts", "attempt", "tasks", "task":
+		values["--format"] = &opts.Format
+	}
 	if action == "start" || action == "retry" || action == "backfill" || action == "reschedule" {
 		flags["--dry-run"], flags["-d"] = &opts.DryRun, &opts.DryRun
 	}
@@ -150,11 +180,16 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 		switch {
 		case arg == "--help" || arg == "-h" || arg == "-help":
 			if action == "version" {
-				fmt.Fprintln(os.Stderr, "Usage: digdag-go version [-e URL] [-c FILE] [-H KEY=VALUE] [-X KEY=VALUE]")
+				fmt.Fprintln(os.Stderr, "Usage: digdag-go version [-e URL] [-c FILE] [-H KEY=VALUE] [--basic-auth USER:PASSWORD] [-X KEY=VALUE]")
 			} else {
 				fmt.Println(usage)
 			}
 			return nil
+		case isLogFlag(arg):
+			if err := in.logs.take(arg, &args); err != nil {
+				return err
+			}
+			continue
 		case arg == "--disable-version-check" && !serving && action != "archive":
 			if err := in.skipVersionCheck(); err != nil {
 				return err
@@ -174,10 +209,9 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 			continue
 		}
 		dst := values[arg]
-		header := action != "archive" && (arg == "-H" || arg == "--header")
+		header := action != "archive" && (arg == "-H" || arg == "--header" || !serving && arg == "--basic-auth")
 		if dst == nil && arg != "-X" && !header && !(params && (arg == "-p" || arg == "--param")) {
-			key, _, _ := strings.Cut(arg, "=")
-			return fmt.Errorf("unsupported %s option: %s", action, key)
+			return fmt.Errorf("unsupported %s option", action)
 		}
 		if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
 			return fmt.Errorf("%s requires a value", arg)
@@ -189,8 +223,8 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 			in.Params = append(in.Params, value)
 		case "-X":
 			in.Properties = append(in.Properties, value)
-		case "-H", "--header":
-			if err := in.addHeader(value); err != nil {
+		case "-H", "--header", "--basic-auth":
+			if err := in.addHeader(arg, value, !serving); err != nil {
 				return err
 			}
 		default:
@@ -244,7 +278,22 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 			settings.Port = port
 		}
 		settings.DisableScheduler = settings.DisableScheduler || disableScheduler
+		settings.DisableLocalAgent = settings.DisableLocalAgent || disableLocalAgent
+		settings.DisableExecutor = settings.DisableExecutor || disableExecutor
+		if err := in.logs.open(in.Inputs, settings); err != nil {
+			return err
+		}
+		defer in.logs.close()
 		return server.Serve(settings)
 	}
+	var archive string
+	if action == "upload" && len(positional) > 0 {
+		archive = positional[0]
+	}
+	if err := in.logs.open(in.Inputs, settings, opts.Output, archive); err != nil {
+		return err
+	}
+	defer in.logs.close()
+	run.Logf(run.LogDebug, "Executing %s", action)
 	return opts.Execute(action, positional, settings)
 }

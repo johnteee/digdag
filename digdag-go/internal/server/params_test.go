@@ -20,7 +20,7 @@ import (
 func parameterDB(t *testing.T) (map[string]string, *sql.DB) {
 	t.Helper()
 	settings := temporaryPostgres(t).Database
-	dsn, _, err := postgresOptions(settings, "param_server")
+	dsn, _, err := postgresOptions(settings, "param_server", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func paramFixtures(t *testing.T, settings map[string]string) (*run.Options, func
 			t.Fatal(err)
 		}
 		opts.Workflow = name
-		if err := Local(opts); err != nil {
+		if err := runLocalFixture(opts); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 	}
@@ -192,7 +192,7 @@ func TestPostgresParamCanceledLogin(t *testing.T) {
 	p, err := newParamServer(map[string]string{
 		"type": "postgresql", "host": "127.0.0.1", "port": fmt.Sprint(listener.Addr().(*net.TCPAddr).Port),
 		"database": "fixture", "user": "fixture", "loginTimeout": "10",
-	})
+	}, config.ServiceAccess{})
 	if err != nil {
 		t.Fatal(err)
 	}

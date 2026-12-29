@@ -221,6 +221,8 @@ func TestPythonFailuresBlockDownstream(t *testing.T) {
 		{"duplicate", `out.write('{"store_params":{},"store_params":{}}')`, "duplicate JSON key"},
 		{"trailing", `out.write('{}{}')`, "expected one JSON value"},
 		{"wrong section", `out.write('{"store_params":3}')`, "store_params"},
+		{"stored retry", `out.write('{"store_params":{"_retry":2}}')`, "unsupported execution parameter"},
+		{"exported handler", `out.write('{"export_params":{"_error":{"sh>":"touch wrong"}}}')`, "unsupported execution parameter"},
 		{"unsupported child", `out.write('{"subtask_config":{"+a":{"sh>":"touch wrong"},"+b":{"unknown>":"x"}}}')`, "unknown>"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

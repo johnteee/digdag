@@ -57,10 +57,12 @@ func TestDeleteProject(t *testing.T) {
 			t.Fatalf("unexpected deletion error: %+v", got)
 		}
 	}
-	if got := decode[apiError](t, f.remove("projects/9"), 404); got.Message != "Resource does not exist: project" {
+	if got := decode[apiError](t, f.remove("projects/9"), 404); got.Message != "Resource does not exist: project id=9" {
 		t.Fatal(got)
 	}
-	decode[apiError](t, f.remove("projects/abc"), 404)
+	if w := f.remove("projects/abc"); w.Code != 404 || w.Body.Len() != 0 {
+		t.Fatalf("projects/abc: HTTP %d body %q, want empty 404", w.Code, w.Body.String())
+	}
 	if ps := f.projects(t, ""); len(ps) != 1 || ps[0].Name != "other" || len(f.projects(t, "?name=foobar")) != 0 {
 		t.Fatalf("deleted project listed: %+v", ps)
 	}

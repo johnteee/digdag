@@ -268,7 +268,7 @@ func TestSecretReferenceRules(t *testing.T) {
 		{"produced template", "sh>: |\n    " + print + "'${'$'}{ foo : key1 }' > out", "Invalid parametrization: '${foo:...}'", nil},
 		{"parameter reference", "sh>: " + print + "'${x}' > out", "V1", []string{"-p", "x=${secret:key1}"}},
 		{"exported reference", "_export: {password: '${secret:key1}'}\n  _env: {V: '${password}'}\n  sh>: " + print + `"$V" > out`, "V1", nil},
-		{"http reference", "_export: {u: 'http://127.0.0.1:1/${secret:key1}'}\n  http>: '${u}'", "unsupported secret", nil},
+		{"http reference", "_export: {u: 'http://127.0.0.1:1/${secret:absent}'}\n  http>: '${u}'", "Secret not found for key: 'absent'", nil},
 		{"fail reference", "fail>: 'bad ${secret:key1}'", "bad ${secret:key1}", nil},
 		{"notify reference", "notify>: 'hi ${secret:key1}'", "unsupported secret", nil},
 		{"evaluated template", "sh>: " + print + "'${obj.x}' > out", "Invalid parametrization: '${foo:...}'", []string{"-p", "obj.x=PRIVATE_${foo:bar}"}},

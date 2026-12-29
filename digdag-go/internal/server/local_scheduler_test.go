@@ -141,6 +141,32 @@ func TestLocalSchedulerReloadAndRevisionScope(t *testing.T) {
 	})
 }
 
+func TestLocalSchedulerColdStartRejectsBadLiveFiles(t *testing.T) {
+	settings := directorySettings(t)
+	dir := t.TempDir()
+	settings.Scheduler = &config.Scheduler{Dir: dir, Defaults: &config.Object{}}
+	localFile(t, dir, "job.dig", "!include : ops.yml\n")
+	localFile(t, dir, "ops.yml", "+show: {echo>: hi}\n")
+	withStore(t, settings, func(f fixture) {
+		if p := decode[projectInfo](t, f.request("projects/1", nil), 200); p.Revision != "1" {
+			t.Fatalf("initial revision: %+v", p)
+		}
+	})
+	localFile(t, dir, "job.dig", "bad: [\n")
+	refuseStore(t, settings, "did not find expected node content")
+	localFile(t, dir, "job.dig", "!include : ops.yml\n")
+	if err := os.Remove(filepath.Join(dir, "ops.yml")); err != nil {
+		t.Fatal(err)
+	}
+	refuseStore(t, settings, "no such file or directory")
+	localFile(t, dir, "ops.yml", "+show: {echo>: changed}\n")
+	withStore(t, settings, func(f fixture) {
+		if p := decode[projectInfo](t, f.request("projects/1", nil), 200); p.Revision != "2" {
+			t.Fatalf("changed valid files did not publish: %+v", p)
+		}
+	})
+}
+
 func TestLocalSchedulerFilenameOrderAndRejectedReload(t *testing.T) {
 	settings := directorySettings(t)
 	dir := t.TempDir()

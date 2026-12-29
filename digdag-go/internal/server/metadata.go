@@ -11,12 +11,17 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/treasure-data/digdag/digdag-go/internal/config"
+	"github.com/treasure-data/digdag/digdag-go/internal/run"
+	"github.com/treasure-data/digdag/digdag-go/internal/schedule"
+	"github.com/treasure-data/digdag/digdag-go/internal/workflow"
 )
 
 func secretCipher(key string) (cipher.AEAD, error) {
@@ -193,7 +198,9 @@ func signHead(req *http.Request, access, secret []byte, region string, at time.T
 	req.Header.Set("X-Amz-Content-Sha256", payload)
 	const signed = "host;x-amz-content-sha256;x-amz-date"
 	headers := "host:" + req.URL.Host + "\nx-amz-content-sha256:" + payload + "\nx-amz-date:" + instant + "\n"
-	canonical := strings.Join([]string{"HEAD", req.URL.EscapedPath(), req.URL.RawQuery, headers, signed, payload}, "\n")
+	// The Java SDK signs the object path with literal slashes and the
+	// version with SigV4 escapes, not the transport's form encoding.
+	canonical := strings.Join([]string{"HEAD", awsEscape(req.URL.Path, false), canonicalQuery(req.URL.Query()), headers, signed, payload}, "\n")
 	scope := date + "/" + region + "/s3/aws4_request"
 	text := fmt.Sprintf("AWS4-HMAC-SHA256\n%s\n%s\n%x", instant, scope, sha256.Sum256([]byte(canonical)))
 	mac := func(key []byte, value string) []byte {
@@ -208,118 +215,265 @@ func signHead(req *http.Request, access, secret []byte, region string, at time.T
 	req.Header.Set("Authorization", fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%x", access, scope, signed, mac(key, text)))
 }
 
-func (s *server) metadata(ctx context.Context, project id, params *config.Object) (*config.Object, error) {
+func s3WaitTarget(base string, params *config.Object) (string, error) {
+	b, k := params.Get("bucket"), params.Get("key")
+	var bucket, key string
+	if command := params.Get("_command"); command != nil {
+		// An empty string still selects the command form. Never ignore a
+		// conflicting option just because it isn't a nonempty string.
+		if b != nil || k != nil {
+			return "", errors.New("s3_wait expects a path or bucket and key, not both")
+		}
+		path, ok := command.(string)
+		if !ok {
+			return "", errors.New("expected an s3_wait> object path")
+		}
+		bucket, key, _ = strings.Cut(path, "/")
+	} else if b != nil && k != nil {
+		var err error
+		if bucket, err = workflow.HTTPScalar(b); err != nil {
+			return "", fmt.Errorf("s3_wait bucket: %w", err)
+		}
+		if key, err = workflow.HTTPScalar(k); err != nil {
+			return "", fmt.Errorf("s3_wait key: %w", err)
+		}
+	}
+	if !config.ValidStorageBucket(bucket) || key == "" {
+		return "", errors.New("s3_wait requires bucket/key")
+	}
+	path := bucket + "/" + key
+	for part := range strings.SplitSeq(path, "/") {
+		if part == "." || part == ".." {
+			return "", errors.New("invalid S3 path")
+		}
+	}
+	// Protect each second slash after escaping literal '%' in the key.
+	// The bucket separator participates when the key starts with '/'.
+	target := base + "/" + strings.ReplaceAll(awsEscape(path, false), "//", "/%2F")
+	if v := params.Get("version_id"); v != nil {
+		version, err := workflow.HTTPScalar(v)
+		if err != nil {
+			return "", fmt.Errorf("s3_wait version_id: %w", err)
+		}
+		target += "?versionId=" + workflow.FormEscape(version)
+	}
+	return target, nil
+}
+
+// Java's inner PollingRetryExecutor is independent of the wait for a
+// missing object or pending job. Never use this for a mutating request.
+func retryCloudRead(status int, poll run.PollState, now time.Time) *run.Poll {
+	if status != http.StatusRequestTimeout && status != http.StatusTooManyRequests && (status < 500 || status >= 600) {
+		return nil
+	}
+	poll.Interval = min(30, 1<<min(poll.Transient, 5))
+	poll.Transient++
+	return &run.Poll{State: poll, At: now.Add(time.Duration(poll.Interval) * time.Second)}
+}
+
+func (s *server) metadata(ctx context.Context, project id, params *config.Object, poll run.PollState) (*config.Object, *run.Poll, error) {
 	aws, err := params.Nested("aws")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if aws != nil {
 		s3, err := aws.Nested("s3")
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		params = config.Merge(aws, s3, params)
 	}
 	value := func(key string) string { v, _ := params.Get(key).(string); return v }
-	if params.Get("path_style_access") != true && value("path_style_access") != "true" {
-		return nil, errors.New("s3_wait requires path_style_access: true")
-	}
-	base, err := endpoint(value("endpoint"))
+	pathStyle, err := s3Flag(params, "path_style_access")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	bucket, key := value("bucket"), value("key")
-	if command := value("_command"); command != "" {
-		if bucket != "" || key != "" {
-			return nil, errors.New("s3_wait expects a path or bucket and key, not both")
+	endpointText, err := s.awsText(project, params, "endpoint", "aws.s3.endpoint")
+	if err != nil {
+		return nil, nil, err
+	}
+	base, err := s.settings.S3WaitTarget(endpointText)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !pathStyle && params.Get("path_style_access") != nil {
+		u, _ := url.Parse(base)
+		if _, err := netip.ParseAddr(u.Hostname()); err != nil {
+			return nil, nil, errors.New("s3_wait path_style_access=false would change the authorized host")
 		}
-		bucket, key, _ = strings.Cut(command, "/")
 	}
-	if bucket == "" || key == "" || strings.Contains(bucket, "/") {
-		return nil, errors.New("s3_wait requires bucket/key")
+	target, err := s3WaitTarget(base, params)
+	if err != nil {
+		return nil, nil, err
 	}
-	parts := strings.Split(bucket+"/"+key, "/")
-	for i, part := range parts {
-		if part == "." || part == ".." || part == "" {
-			return nil, errors.New("invalid S3 path")
-		}
-		parts[i] = strings.ReplaceAll(url.QueryEscape(part), "+", "%20")
+	if secret, ok, err := s.projectSecret(project, "aws.s3.sse_c_key"); err != nil {
+		return nil, nil, err
+	} else if ok && secret != "" {
+		return nil, nil, errors.New("s3_wait sse_c_key is unsupported")
 	}
-	target := base + "/" + strings.Join(parts, "/")
-	if params.Has("version_id") {
-		return nil, errors.New("s3_wait version_id is unsupported")
+	region, err := s.awsText(project, params, "region", "aws.s3.region", "aws.region")
+	if err != nil {
+		return nil, nil, err
 	}
-	region := value("region")
 	if region == "" {
 		region = "us-east-1"
+	} else if !config.ValidS3Region(region) {
+		return nil, nil, errors.New("invalid S3 signing region")
 	}
-	timeout, err := time.ParseDuration(value("timeout"))
-	if err != nil || timeout <= 0 {
-		return nil, errors.New("s3_wait requires a positive timeout duration")
+	var timeoutMS int64
+	hasTimeout := params.Get("timeout") != nil
+	if hasTimeout {
+		timeoutMS, err = schedule.ParseDurationMillis("s3_wait timeout", value("timeout"))
+		if err != nil {
+			return nil, nil, err
+		}
 	}
-	cont, ok := params.Get("continue_on_timeout").(bool)
-	if !ok && params.Has("continue_on_timeout") {
-		return nil, errors.New("continue_on_timeout must be boolean")
+	cont, err := s3Flag(params, "continue_on_timeout")
+	if err != nil {
+		return nil, nil, err
 	}
 	access, secret, err := s.credentials(project)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
+	// Java records the start before the first HEAD and keeps it across polls.
+	start := time.Now().UTC()
+	if poll.WaitStart != 0 {
+		start = time.UnixMilli(poll.WaitStart).UTC()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	signHead(req, access, secret, region, time.Now().UTC())
+	resp, err := objectHTTP.Do(req)
+	now := time.Now().UTC()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
+		}
+		return nil, nil, errors.New("s3_wait HEAD failed")
+	}
+	resp.Body.Close()
+	poll.WaitStart = start.UnixMilli()
+	if next := retryCloudRead(resp.StatusCode, poll, now); next != nil {
+		return nil, next, nil
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNotFound {
+		return nil, nil, fmt.Errorf("s3_wait HEAD returned HTTP %d", resp.StatusCode)
+	}
+	// An explicit zero expires after the first HEAD, even if it found the object.
+	elapsedMS := now.UnixMilli() - start.UnixMilli()
+	expired := hasTimeout && timeoutMS <= elapsedMS
+	if expired && !cont {
+		return nil, nil, errors.New("Timeout happened (polling timeout)")
+	}
+	if !expired && resp.StatusCode == http.StatusNotFound {
+		delay := s3Delay(poll.Retry, timeoutMS, elapsedMS)
+		next := &run.Poll{State: run.PollState{WaitStart: start.UnixMilli(), Retry: poll.Retry + 1, Interval: int(delay / time.Second)}, At: now.Add(delay)}
+		return nil, next, nil
+	}
 	store, s3 := &config.Object{}, &config.Object{}
 	store.Set("s3", s3)
-	for {
-		req, err := http.NewRequestWithContext(ctx, http.MethodHead, target, nil)
-		if err != nil {
-			return nil, err
-		}
-		signHead(req, access, secret, region, time.Now().UTC())
-		resp, err := localHTTP.Do(req)
-		if err == nil {
-			resp.Body.Close()
-			switch resp.StatusCode {
-			case http.StatusOK:
-				s3.Set("last_object", objectMetadata(resp))
-				return store, nil
-			case http.StatusNotFound:
-				select {
-				case <-time.After(time.Second):
-					continue
-				case <-ctx.Done():
+	if !expired {
+		for _, values := range resp.Header {
+			for _, value := range values {
+				if strings.Contains(value, req.Header.Get("Authorization")) {
+					return nil, nil, errors.New("s3_wait received reflected authorization")
 				}
-			default:
-				return nil, fmt.Errorf("s3_wait HEAD returned HTTP %d", resp.StatusCode)
 			}
-		} else if ctx.Err() == nil {
-			return nil, errors.New("s3_wait HEAD failed")
 		}
-		if ctx.Err() == context.Canceled {
-			return nil, ctx.Err()
-		}
-		if cont {
-			return store, nil
-		}
-		return nil, errors.New("s3_wait timed out")
+		s3.Set("last_object", objectMetadata(resp))
 	}
+	return store, nil, nil
 }
 
-func objectMetadata(resp *http.Response) *config.Object {
-	obj, meta, user := &config.Object{}, &config.Object{}, &config.Object{}
-	keys := make([]string, 0, len(resp.Header))
-	for k := range resp.Header {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		if name, ok := strings.CutPrefix(strings.ToLower(k), "x-amz-meta-"); ok {
-			user.Set(name, resp.Header.Get(k))
-		} else {
-			meta.Set(k, resp.Header.Get(k))
+// awsText prefers the first present project secret, then the workflow value.
+func (s *server) awsText(project id, params *config.Object, key string, secrets ...string) (string, error) {
+	for _, name := range secrets {
+		value, ok, err := s.projectSecret(project, name)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return value, nil
 		}
 	}
-	if resp.ContentLength >= 0 {
-		meta.Set("Content-Length", resp.ContentLength)
+	value := params.Get(key)
+	text, ok := value.(string)
+	if !ok && value != nil {
+		return "", fmt.Errorf("s3_wait %s must be a string", key)
+	}
+	return text, nil
+}
+
+func s3Flag(params *config.Object, key string) (bool, error) {
+	v, err := config.Boolean(params.Get(key))
+	if err != nil {
+		return false, fmt.Errorf("%s must be boolean", key)
+	}
+	return v, nil
+}
+
+func s3Delay(retry int, timeoutMS, elapsedMS int64) time.Duration {
+	msec := int64(5000)
+	for i := 0; i < retry && msec < 300000; i++ {
+		msec *= 2
+	}
+	if msec > 300000 {
+		msec = 300000
+	}
+	if timeoutMS > 0 && elapsedMS >= 0 {
+		msec = min(msec, timeoutMS-elapsedMS)
+	}
+	if msec < 5000 {
+		msec = 5000
+	}
+	// Ceiling matches Java: a remaining delay that is not a whole second still
+	// gets another check if the sum would not exceed the timeout.
+	return time.Duration((msec+999)/1000) * time.Second
+}
+
+// The Java SDK exposes raw metadata separately from user metadata. net/http
+// canonicalizes names, so keep the documented HTTP spelling and lowercase
+// AWS keys. As in Java, the last value wins for repeated response headers.
+func objectMetadata(resp *http.Response) *config.Object {
+	obj, meta, user := &config.Object{}, &config.Object{}, &config.Object{}
+	for _, k := range slices.Sorted(maps.Keys(resp.Header)) {
+		values := resp.Header[k]
+		value := values[len(values)-1]
+		switch k {
+		case "Connection", "Date", "Server", "X-Amz-Request-Id", "X-Amz-Id-2", "X-Amz-Expiration", "X-Amz-Restore":
+			continue
+		case "Content-Length":
+			meta.Set(k, resp.ContentLength)
+		case "Content-Md5":
+			meta.Set("Content-MD5", value)
+		case "Etag":
+			meta.Set("ETag", strings.Trim(value, `"`))
+		case "Last-Modified":
+			if at, err := http.ParseTime(value); err == nil {
+				meta.Set(k, at.UnixMilli())
+			}
+		case "X-Amz-Mp-Parts-Count":
+			if count, err := strconv.ParseInt(value, 10, 32); err == nil {
+				meta.Set("x-amz-mp-parts-count", count)
+			} else {
+				// Preserve the original Go value pending a retry policy decision.
+				meta.Set("x-amz-mp-parts-count", value)
+			}
+		case "X-Amz-Request-Charged":
+			meta.Set("x-amz-request-charged", "requester")
+		default:
+			if name, ok := strings.CutPrefix(k, "X-Amz-Meta-"); ok {
+				user.Set(strings.ToLower(name), value)
+				continue
+			}
+			if strings.HasPrefix(k, "X-Amz-") || strings.HasPrefix(k, "X-Amzn-") {
+				k = strings.ToLower(k)
+			}
+			meta.Set(k, value)
+		}
 	}
 	obj.Set("metadata", meta)
 	obj.Set("user_metadata", user)

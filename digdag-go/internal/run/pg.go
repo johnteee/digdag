@@ -6,10 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
-	"strings"
 
 	"github.com/treasure-data/digdag/digdag-go/internal/config"
-	"github.com/treasure-data/digdag/digdag-go/internal/workflow"
 )
 
 var queryIDPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -24,17 +22,7 @@ type PGTask struct {
 	Read   func(*sql.Rows, config.PGLimits) (*config.Object, error)
 }
 
-func (q *scheduler) runPG(ctx context.Context, n *step, all *config.Object, files workspace, extended bool, log TaskLog) (taskResult, error) {
-	query, err := q.templateCommand(ctx, files, all, "query", "SQL", extended)
-	if err != nil {
-		return taskResult{}, err
-	}
-	if strings.TrimSpace(query) == "" {
-		return taskResult{}, errors.New("pg> requires a SQL template or query")
-	}
-	if err := workflow.CheckCommand(query); err != nil {
-		return taskResult{}, err
-	}
+func (q *scheduler) runPG(ctx context.Context, n *step, all *config.Object, files workspace, query string, log TaskLog) (taskResult, error) {
 	job := PGTask{Params: all, SQL: query, State: n.poll, Log: log}
 	mode := "false"
 	if v := all.Get("store_last_results"); v != nil {

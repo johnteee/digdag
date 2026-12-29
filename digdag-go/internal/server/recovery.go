@@ -1,7 +1,10 @@
 package server
 
 import (
+	"bytes"
+	"crypto/md5"
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"time"
@@ -36,8 +39,15 @@ type published struct {
 	Project, Revision string
 	Created           time.Time
 	Archive           []byte
+	ArchiveType       string         `json:",omitempty"`
+	ArchivePath       string         `json:",omitempty"`
+	ArchiveMD5        []byte         `json:",omitempty"`
 	Local             *localRevision `json:",omitempty"`
 	Schedules         []cursor
+	// StrictZones marks a revision published under the current timezone
+	// rules. Older journal records omit it, so archive call> can still
+	// restore a previously accepted host name such as EST.
+	StrictZones bool `json:",omitempty"`
 }
 
 type sealed struct {
@@ -116,6 +126,27 @@ func (s *server) restore(c change) error {
 		} else {
 			if s.settings.Scheduler != nil {
 				return errors.New("archive server history cannot be opened by scheduler")
+			}
+			if v.ArchiveType != "" {
+				if s.archiveStore == nil || s.archiveKind != v.ArchiveType || v.ArchivePath == "" {
+					return errors.New("object archive history requires the original archive settings")
+				}
+				if v.ArchiveType == "gcs" && len(v.ArchiveMD5) != md5.Size {
+					return errHistory
+				}
+				data, err := s.archiveStore.get(v.ArchivePath)
+				if err != nil {
+					return fmt.Errorf("%s archive: %w", s.archiveKind, err)
+				}
+				// New publications pin the uploaded bytes. A record from
+				// before that digest still restores whatever the key returns.
+				if len(v.ArchiveMD5) > 0 {
+					sum := md5.Sum(data)
+					if !bytes.Equal(sum[:], v.ArchiveMD5) {
+						return errHistory
+					}
+				}
+				v.Archive = data
 			}
 			dir, err := workspace(v.Archive)
 			if err != nil {

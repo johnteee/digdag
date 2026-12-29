@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -73,8 +74,10 @@ func (s *server) pgSettings(project id, params *config.Object) (map[string]strin
 	return db, nil
 }
 
-func (s *server) pgConnector(project id, params *config.Object) (*paramConnector, string, error) {
-	for _, key := range []string{"sslmode", "sslfactory", "sslrootcert", "sslcert", "sslkey"} {
+var unsupportedPGOptions = [...]string{"sslmode", "sslfactory", "sslrootcert", "sslcert", "sslkey"}
+
+func (s *server) pgOptions(project id, params *config.Object) (map[string]string, string, error) {
+	for _, key := range unsupportedPGOptions {
 		if params.Has(key) {
 			return nil, "", fmt.Errorf("pg> unsupported %s", key)
 		}
@@ -101,19 +104,34 @@ func (s *server) pgConnector(project id, params *config.Object) (*paramConnector
 			delete(db, key)
 		}
 	}
-	dsn, timeout, err := postgresOptions(db, "pg")
-	if err != nil {
-		return nil, "", err
+	access := s.settings.Services
+	if access.PGRootCert != "" && !loopback(db["host"]) && db["host"] != "localhost" {
+		db["sslrootcert"] = access.PGRootCert
 	}
-	c, err := pq.NewConnector(dsn)
-	if err != nil {
-		return nil, "", errors.New("pg> invalid connection settings")
+	return db, schema, nil
+}
+
+// A project secret can change between polls, even between two approved hosts.
+// A query ID only fences writes within the same database and status table.
+// Keep the binding private and allow password rotation.
+func (w pgWrite) target(id string, db map[string]string, schema string) string {
+	port := db["port"]
+	if port == "" {
+		port = "5432"
 	}
-	return &paramConnector{Connector: *c, timeout: timeout}, schema, nil
+	h := sha256.New()
+	fmt.Fprintf(h, "%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s", id, strings.ToLower(db["host"]), port,
+		db["database"], db["user"], schema, w.schema, w.table)
+	return fmt.Sprintf("%x", h.Sum(nil))
 }
 
 func (s *server) runPG(ctx context.Context, project id, job run.PGTask) (*config.Object, *run.Poll, error) {
-	connector, schema, err := s.pgConnector(project, job.Params)
+	options, schema, err := s.pgOptions(project, job.Params)
+	if err != nil {
+		return nil, nil, err
+	}
+	allowed := s.settings.Services.PG
+	connector, err := newPGConnector(options, "pg", allowed)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -126,8 +144,15 @@ func (s *server) runPG(ctx context.Context, project id, job run.PGTask) (*config
 		if job.State.QueryID == "" {
 			// The scheduler commits the identity before the first possible
 			// effect. Direct retries retain it; a new generation doesn't.
-			return nil, &run.Poll{At: time.Now().UTC(), State: run.PollState{QueryID: uuid()}}, nil
+			state := run.PollState{QueryID: uuid()}
+			if len(allowed) != 0 {
+				state.QueryTarget = write.target(state.QueryID, options, schema)
+			}
+			return nil, &run.Poll{At: time.Now().UTC(), State: state}, nil
 		}
+	}
+	if len(allowed) != 0 && job.State.QueryID != "" && (job.Read != nil || job.State.QueryTarget != write.target(job.State.QueryID, options, schema)) {
+		return nil, nil, errors.New("pg> write destination changed while the query was pending")
 	}
 	// Keep the exact session, including the schema, until the result is
 	// drained or COMMIT acknowledged. Never let sql.DB resend a statement.

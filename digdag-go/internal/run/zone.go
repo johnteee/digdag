@@ -67,7 +67,7 @@ func (e evaluation) inZone(ctx context.Context, zone *time.Location) (*config.Ob
 
 // EvaluateWorker runs only in the short-lived evaluator process.
 func EvaluateWorker(zone string) error {
-	loc, err := schedule.Location(zone)
+	loc, err := schedule.StoredLocation(zone)
 	if err != nil {
 		return err
 	}

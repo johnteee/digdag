@@ -46,30 +46,37 @@ func (v *localRevision) restore() ([]workflow.Workflow, error) {
 	return flows, nil
 }
 
-// Validate the entire initial project before creating logs or opening a store.
-func prepareScheduler(settings *config.Settings) ([]workflow.Workflow, error) {
+// Resolve the watched directory before creating logs or opening a store.
+// Live files are validated separately so a stored revision can still load
+// after a later binary rejects a timezone those files already used.
+func prepareScheduler(settings *config.Settings) error {
 	watch := *settings.Scheduler
 	watch.Defaults = config.Merge(watch.Defaults)
 	path, err := (run.Options{Project: watch.Dir}).ProjectDir(watch.Defaults)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := workflow.ValidateParams(watch.Defaults); err != nil {
-		return nil, err
+		return err
 	}
 	watch.Dir, err = filepath.EvalSymlinks(path)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	for _, dir := range []string{settings.DatabaseDir, settings.TaskLog} {
+	for _, dir := range []string{settings.DatabaseDir, settings.TaskLog, settings.AccessLog} {
 		if dir != "" {
 			if err := separateDirs(watch.Dir, dir); err != nil {
-				return nil, fmt.Errorf("scheduler project and storage: %w", err)
+				return fmt.Errorf("scheduler project and storage: %w", err)
 			}
 		}
 	}
 	settings.Scheduler = &watch
-	return workflow.LoadProject(watch.Dir)
+	return nil
+}
+
+func directoryHasHistory(dir string) bool {
+	_, err := os.Stat(filepath.Join(dir, logName))
+	return err == nil
 }
 
 // Java's ArchiveMetadata compares object contents, not source locations or
@@ -118,6 +125,18 @@ func (s *server) nextLocalRevision() string {
 	return strconv.FormatInt(s.revisionCount+1, 10)
 }
 
+// keepStoredLocal allows startup only when today's files still describe the
+// last stored revision. A changed or unrestorable definition must not keep
+// old timers against new scripts.
+func (s *server) keepStoredLocal(flows []workflow.Workflow) bool {
+	n := len(s.projects)
+	if n == 0 || s.settings.Scheduler == nil {
+		return false
+	}
+	last := s.projects[n-1].revision("")
+	return last != nil && last.matches(flows, s.settings.Scheduler.Defaults)
+}
+
 func (s *server) publishLocal(flows []workflow.Workflow) error {
 	watch := s.settings.Scheduler
 	s.mu.Lock()
@@ -144,7 +163,7 @@ func (s *server) publishLocal(flows []workflow.Workflow) error {
 	v := &published{Project: "default", Revision: s.nextLocalRevision(), Created: at.Truncate(time.Second), Local: local}
 	_, err := s.publish(v, flows, publication{from: at})
 	if err == nil {
-		fmt.Fprintln(os.Stderr, "Added new revision", v.Revision)
+		run.Logf(run.LogInfo, "Added new revision %s", v.Revision)
 	}
 	return err
 }

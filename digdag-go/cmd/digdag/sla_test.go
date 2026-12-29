@@ -27,6 +27,32 @@ func TestLocalSLAAndInlineCall(t *testing.T) {
 	expectMissing(t, "wrong")
 }
 
+// Four static rows, two monitor rows and three generated rows. Reopening a
+// saved session must neither free the monitor's slots nor charge them twice.
+func TestLocalSLAResumeTaskBudget(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `sla:
+  duration: '00:00'
+  alert: false
+  +mark: {sh>: 'printf M >> monitor'}
++before: {sh>: 'printf S >> trace'}
++gen:
+  loop>: 2
+  _do: {sh>: 'printf G >> trace'}
++after: {sh>: 'printf P >> trace'}
+`)
+	for range 2 {
+		invoke(t, "Too many tasks", "job", "-t", "2016-01-01", "-Xexecutor.task_max_run=8")
+		expectFile(t, "monitor", "M")
+		expectFile(t, "trace", "S")
+	}
+	for range 2 {
+		invoke(t, "", "job", "-t", "2016-01-01", "-Xexecutor.task_max_run=9")
+		expectFile(t, "monitor", "M")
+		expectFile(t, "trace", "SGGP")
+	}
+}
+
 func TestInvalidSLAAndDeliveryBeforeEffects(t *testing.T) {
 	t.Chdir(project(t))
 	for _, tc := range []struct{ spec, want string }{

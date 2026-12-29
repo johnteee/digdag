@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -13,15 +14,18 @@ import (
 	"github.com/treasure-data/digdag/digdag-go/internal/server"
 )
 
-const checkUsage = `digdag-go check [WORKFLOW[.dig]] [--project DIR] [-c FILE] [-X KEY=VALUE] [-P FILE] [-p KEY=VALUE]`
+const checkUsage = `digdag-go check [--compat [--target local|server|scheduler]] [WORKFLOW[.dig]] [--project DIR] [-c FILE] [-X KEY=VALUE] [-P FILE] [-p KEY=VALUE]`
 
 const usage = `Usage: digdag-go run [options] WORKFLOW[.dig] [+task] [options]
 Alias: r. Run a trusted local workflow or a named subtree.
-Operators: sh>, py>, rb>, if>, for_each>, loop>, for_range>, call>, require>, wait>,
-  http>, http_call> and mail> (trusted numeric loopback only), pg> (dedicated loopback PostgreSQL),
-  param_set> and param_get> (dedicated loopback PostgreSQL or Redis), notify>, echo>, fail>.
+Operators: sh>, py>, rb> and embulk> (optionally in docker:), if>, for_each>, loop>, for_range>, call>, require>, wait>,
+  http> and http_call> (numeric loopback HTTP or explicitly allowed origins),
+  mail>, pg>, param_set> and param_get> (loopback or explicitly allowed TLS endpoints),
+  notify>, echo>, fail>.
   -c, --config FILE   Properties file instead of the default config
-  -X KEY=VALUE        Set a property (repeatable)
+  -X KEY=VALUE Set a property (repeatable)
+  -l, --log-level LEVEL   Diagnostics: error, warn, info (default), debug or trace
+  -L, --log FILE          Append diagnostics to FILE, or - for stdout
   -P, --params-file FILE  YAML or JSON parameters
   -p, --param KEY=VALUE   Set a parameter, including dotted keys (repeatable)
   --project DIR       Project directory (default: current directory)
@@ -41,18 +45,22 @@ Operators: sh>, py>, rb>, if>, for_each>, loop>, for_range>, call>, require>, wa
   ` + initUsage + `
   ` + checkUsage + `
     Alias: c. Show all definitions, input parameters and schedules without running tasks or saving state.
-  digdag-go archive [--project DIR] [-o FILE]  Create a new file (default digdag.archive.tar.gz)
+    --compat  Report static Go migration issues instead, without printing parameter values.
+  digdag-go archive [--project DIR] [-o FILE] [--copy-outgoing-symlinks]  Create a new file (default digdag.archive.tar.gz)
   digdag-go --version  Print the client version without contacting a server
 
-Trusted loopback only; no authentication or sandbox:
+Trusted users only; loopback listener, optional Basic authentication, no sandbox:
+  Server-only operators: s3_wait>, gcs_wait>, bq>, bq_load>, bq_extract> and bq_ddl>.
+    Project credentials and authorized endpoints required; load, extract and DDL require separate grants.
   digdag-go version  Show client and server versions without a compatibility check
-  digdag-go server (--memory | -o DIR | -c FILE) [-O DIR] [--bind 127.0.0.1] [--port 65432] [--disable-scheduler]
+  digdag-go server (--memory | -o DIR | -c FILE) [-O DIR] [-A DIR] [--bind 127.0.0.1] [--port 65432] [--disable-scheduler] [--disable-local-agent] [--disable-executor-loop]
   digdag-go scheduler [--project DIR] [server options] [-P FILE] [-p KEY=VALUE]
     Alias: sched. Watch and run project "default" in place. Memory by default; no uploads.
     --disable-scheduler stops timers, not reload, manual starts or recovery.
+    --disable-local-agent queues tasks without running operators. --disable-executor-loop admits attempts without dispatching tasks.
   -o, --database DIR  Dedicated Go history directory (not H2)
   -c, --config FILE   Server properties; database.type=postgresql needs a dedicated Go database
-  digdag-go push PROJECT [--project DIR] [-r REVISION] [--schedule-from INSTANT]
+  digdag-go push PROJECT [--project DIR] [-r REVISION] [--schedule-from INSTANT] [--copy-outgoing-symlinks]
   digdag-go upload ARCHIVE PROJECT [-r REVISION]
   digdag-go download PROJECT [-r REVISION] [-o DIR]  Extract to a new or empty directory
   -r, --revision NAME   Upload as NAME or download NAME instead of the latest revision
@@ -76,11 +84,14 @@ Trusted loopback only; no authentication or sandbox:
     Global workflows: --order asc|desc
   digdag-go sessions [PROJECT [WORKFLOW]] | session ID
   digdag-go attempts [SESSION_ID] [--include-retried] | attempt ID | tasks ATTEMPT_ID
+    --format json|java  JSON (default) or Java CLI text for attempts, attempt, tasks and task
     Lists: -i, --last-id ID (exclusive); -s, --page-size N (attempts and project sessions)
     Aliases: project, workflow, session, task, schedule, logs
   digdag-go secrets (--local | --project NAME) [--set KEY=VALUE... | --delete KEY...]
     Alias: secret. List, set or delete keys for run (--local) or a server project.
 Client: -e URL (default http://127.0.0.1:65432), -c FILE, -H KEY=VALUE.
+  Remote API: verified HTTPS through a trusted reverse proxy; HTTP only on numeric loopback.
+  --basic-auth USER:PASSWORD  Visible in process listings; prefer client.http.headers.Authorization in a private -c file.
   --disable-version-check  Skip the compatibility check for this client command
 Start and retry: -P FILE, -p KEY=VALUE. Start TIME: daily, hourly, now or "yyyy-MM-dd[ HH:mm:ss]".`
 
@@ -123,11 +134,12 @@ func execute(args []string) error {
 		return errors.New(usage)
 	}
 	path, args := globalConfig(args)
+	var logs logOptions
 	in := remoteOptions{Inputs: config.Inputs{ConfigPath: path}}
 	check := args[0] == "check" || args[0] == "c"
 	switch args[0] {
 	case "init", "new":
-		return initProject(args[1:])
+		return initProject(args[1:], path)
 	case "secrets", "secret":
 		return in.secretsCommand(args[1:])
 	case "scheduler", "sched":
@@ -148,6 +160,8 @@ func execute(args []string) error {
 		return errors.New(usage)
 	}
 
+	compat := check && slices.Contains(args, "--compat")
+	var seenCompat, seenTarget bool
 	// Digdag accepts options on both sides of the workflow name.
 	opts := run.Options{Project: ".", Save: ".digdag/status", Session: "last"}
 	once := func(dst *string, flag, value string) error {
@@ -160,6 +174,42 @@ func execute(args []string) error {
 	for len(args) > 0 {
 		arg := args[0]
 		args = args[1:]
+		if isLogFlag(arg) {
+			if err := logs.take(arg, &args); err != nil {
+				return err
+			}
+			continue
+		}
+		if compat && arg == "--compat" {
+			if seenCompat {
+				return errors.New("can only specify --compat once")
+			}
+			seenCompat = true
+			continue
+		}
+		if check && (arg == "--target" || strings.HasPrefix(arg, "--target=")) {
+			if !compat {
+				return errors.New("--target is only valid with check --compat")
+			}
+			if seenTarget {
+				return errors.New("can only specify --target once")
+			}
+			seenTarget = true
+			value, inline := strings.CutPrefix(arg, "--target=")
+			if !inline {
+				if len(args) == 0 {
+					return errors.New("--target requires local, server or scheduler")
+				}
+				value, args = args[0], args[1:]
+			}
+			switch value {
+			case "local", "server", "scheduler":
+				opts.Inputs.CheckTarget = value
+			default:
+				return errors.New("--target expects local, server or scheduler")
+			}
+			continue
+		}
 		if !check {
 			switch arg {
 			case "--no-save":
@@ -233,6 +283,9 @@ func execute(args []string) error {
 				continue
 			}
 			if strings.HasPrefix(arg, "-") {
+				if compat {
+					return errors.New("unsupported check --compat option")
+				}
 				key, _, _ := strings.Cut(arg, "=")
 				if check {
 					return fmt.Errorf("unsupported check option: %s", key)
@@ -244,6 +297,8 @@ func execute(args []string) error {
 				return errors.New(usage)
 			case opts.Workflow == "":
 				opts.Workflow = arg
+			case compat:
+				return errors.New("usage: " + checkUsage)
 			case check:
 				fmt.Fprintln(os.Stderr, "Usage:", checkUsage)
 				return nil
@@ -257,7 +312,18 @@ func execute(args []string) error {
 	if opts.Inputs.ConfigPath == "" {
 		opts.Inputs.ConfigPath = path
 	}
+	if compat {
+		if logs.dest != "" {
+			return errors.New("check --compat does not write a process log")
+		}
+		return server.CheckCompatibility(opts)
+	}
 	if check {
+		if err := logs.open(opts.Inputs, config.Settings{}); err != nil {
+			return err
+		}
+		defer logs.close()
+		run.Logf(run.LogDebug, "Checking workflow definitions")
 		return run.Check(opts)
 	}
 	if opts.Workflow == "" {
@@ -268,5 +334,17 @@ func execute(args []string) error {
 	if opts.NoSave && (opts.Goal != "" || opts.End != "") {
 		return errors.New("--no-save cannot be combined with --goal or --end; use a positional +task to run a subtree")
 	}
-	return server.Local(opts)
+	settings, err := opts.Inputs.Load("run")
+	if err != nil {
+		return err
+	}
+	save := opts.Save
+	if !filepath.IsAbs(save) {
+		save = filepath.Join(opts.Project, save)
+	}
+	if err := logs.open(opts.Inputs, settings, save); err != nil {
+		return err
+	}
+	defer logs.close()
+	return server.Local(opts, settings)
 }

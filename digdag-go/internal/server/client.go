@@ -3,10 +3,12 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,6 +30,7 @@ type Command struct {
 	Name                    string
 	DryRun                  bool
 	IncludeRetried          bool
+	Format                  string
 	LastID, PageSize, Order string
 	Follow, Verbose         bool
 	ScheduleFrom            string
@@ -35,6 +38,7 @@ type Command struct {
 	SkipTo                  string
 	RunAt                   string
 	Force                   bool // delete without the y/N prompt
+	CopyOutgoingSymlinks    bool
 	// Delay even prompting for secrets until the version and project checks pass.
 	ReadSecrets func() (set []Secret, del []string, err error)
 }
@@ -44,6 +48,27 @@ type Secret struct{ Key, Value string }
 type client struct {
 	base    string
 	headers map[string]string
+}
+
+// Only the CLI can select a remote origin. Keep storage and notifications
+// on their own transports. A redirect is never another API endpoint.
+var apiHTTP = &http.Client{
+	Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
+			// Transport can detach a pending dial from the request deadline.
+			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			return dialService(ctx, address)
+		},
+		TLSHandshakeTimeout: 10 * time.Second,
+		IdleConnTimeout:     30 * time.Second,
+	},
+	Timeout:       30 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+func (c client) sensitive() bool {
+	return c.headers["Authorization"] != "" || strings.HasPrefix(c.base, "https://")
 }
 
 func (c client) call(method, path string, data []byte, kind string, out any) error {
@@ -62,19 +87,44 @@ func (c client) call(method, path string, data []byte, kind string, out any) err
 		r.Header.Set("Content-Type", kind)
 	}
 	readOnly := method == http.MethodGet || path == retryPreviewPath
-	resp, err := localHTTP.Do(r)
+	private := c.sensitive()
+	resp, err := apiHTTP.Do(r)
 	if err != nil {
+		// Transport errors can contain a server-supplied reason, URL or
+		// malformed Location. Even a custom loopback header can be a credential.
+		if private || len(c.headers) != 0 {
+			err = errors.New("API connection failed; check the endpoint and TLS certificate")
+		}
 		if !readOnly {
 			return fmt.Errorf("submission outcome unknown; inspect server history before retrying: %w", err)
 		}
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && (resp.StatusCode != http.StatusConflict || path != "attempts") &&
+		(private || resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		return &apiError{resp.StatusCode, fmt.Sprintf("HTTP %d", resp.StatusCode)}
+	}
+	// net/http decodes gzip only when it added Accept-Encoding itself.
+	if encoding := resp.Header.Get("Content-Encoding"); encoding == "gzip" || encoding == "deflate" {
+		decoded, err := decompressHTTP(resp.Body, encoding)
+		if err != nil {
+			if private {
+				err = errors.New("invalid compressed API response")
+			}
+			if !readOnly {
+				return fmt.Errorf("submission outcome unknown; invalid server response: %w", err)
+			}
+			return err
+		}
+		defer decoded.Close()
+		resp.Body = decoded
+	}
 	if resp.StatusCode != http.StatusOK {
 		d := json.NewDecoder(resp.Body)
 		if resp.StatusCode == 409 && path == "attempts" {
 			var a attemptInfo
-			if err := d.Decode(&a); err != nil || a.ID == "" {
+			if err := d.Decode(&a); err != nil || a.ID == "" || a.SessionID == "" {
 				return errors.New("HTTP 409: session attempt conflict")
 			}
 			when := a.SessionTime
@@ -84,20 +134,30 @@ func (c client) call(method, path string, data []byte, kind string, out any) err
 					format = time.RFC3339
 				}
 				when = t.Format(format)
+			} else {
+				return errors.New("HTTP 409: session attempt conflict")
 			}
 			return fmt.Errorf("A session for the requested session_time already exists (session_id=%s, attempt_id=%s, session_time=%s)\nhint: use `digdag-go retry %s --latest-revision --all` to run the session again", a.SessionID, a.ID, when, a.ID)
 		}
 		var api apiError
 		if err := d.Decode(&api); err == nil && api.Message != "" {
+			for _, value := range c.headers {
+				if value != "" && strings.Contains(api.Message, value) {
+					return &apiError{resp.StatusCode, fmt.Sprintf("HTTP %d", resp.StatusCode)}
+				}
+			}
 			api.Status = resp.StatusCode
 			return fmt.Errorf("HTTP %d: %w", resp.StatusCode, &api)
 		}
-		return fmt.Errorf("HTTP %s", resp.Status)
+		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	if consume, ok := out.(func(io.Reader) error); ok {
 		return consume(resp.Body)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		if private {
+			err = errors.New("cannot unmarshal API response")
+		}
 		if !readOnly {
 			return fmt.Errorf("submission outcome unknown; invalid server response: %w", err)
 		}
@@ -215,7 +275,7 @@ func (o Command) start(c client, project, flow string, params *config.Object) er
 	if err != nil {
 		return err
 	}
-	req := request{WorkflowID: wid, SessionTime: t, Params: params}
+	req := request{WorkflowID: wid, SessionTime: apiInstant{&t}, Params: params}
 	if o.Name != "" {
 		req.RetryName = &o.Name
 	}
@@ -248,7 +308,8 @@ func (o Command) retry(c client, key string, params *config.Object) error {
 	if o.Name == "" {
 		o.Name = uuid()
 	}
-	req := request{WorkflowID: wid, SessionTime: t.UTC(), RetryName: &o.Name, Params: config.Merge(source.Params, params)}
+	t = t.UTC()
+	req := request{WorkflowID: wid, SessionTime: apiInstant{&t}, RetryName: &o.Name, Params: config.Merge(source.Params, params)}
 	if !o.All {
 		req.Resume = &resume{AttemptID: source.ID, Mode: "failed"}
 		if o.From != "" {
@@ -446,6 +507,9 @@ func (o Command) listQuery(action string, args []string) (url.Values, error) {
 }
 
 func (o Command) Execute(action string, args []string, settings config.Settings) error {
+	if o.Format != "" && o.Format != "json" && o.Format != "java" {
+		return errors.New("--format expects json or java")
+	}
 	var q url.Values
 	switch action {
 	case "version":
@@ -466,7 +530,7 @@ func (o Command) Execute(action string, args []string, settings config.Settings)
 		if len(args) != 0 {
 			return errors.New("archive does not take arguments")
 		}
-		return createArchive(o.ProjectDir, o.Output)
+		return createArchive(o.ProjectDir, o.Output, o.CopyOutgoingSymlinks, settings.PrivateFiles)
 	case "upload":
 		if len(args) != 2 {
 			return errors.New("upload requires ARCHIVE PROJECT")
@@ -515,19 +579,20 @@ func (o Command) Execute(action string, args []string, settings config.Settings)
 			return errors.New("choose one of --all, --resume or --resume-from +NAME")
 		}
 	}
-	raw := settings.Endpoint
-	if raw == "" {
-		raw = "http://" + defaultHost + ":" + defaultPort
-	} else if !strings.Contains(raw, "://") {
-		raw = "http://" + raw
-	}
-	base, err := endpoint(raw)
+	base, headers, err := settings.ClientTarget()
 	if err != nil {
 		return err
 	}
-	c := client{base, settings.Headers}
+	c := client{base, headers}
 	if action == "version" {
 		return c.showVersion()
+	}
+	if strings.HasPrefix(base, "https://") {
+		if headers["Authorization"] == "" {
+			return errors.New("HTTPS API commands require Authorization; configure client.http.headers.Authorization or --basic-auth")
+		}
+		// Never delegate project or task data to a second origin.
+		settings.DisableDirectDownload = true
 	}
 	if !settings.DisableVersionCheck {
 		if err := c.checkVersion(settings.VersionCheckMode); err != nil {
@@ -541,7 +606,7 @@ func (o Command) Execute(action string, args []string, settings config.Settings)
 	case "schedules", "enable", "disable", "reschedule", "backfill":
 		return o.schedules(c, action, args)
 	case "push":
-		data, err := pack(o.ProjectDir)
+		data, err := packProject(o.ProjectDir, o.CopyOutgoingSymlinks, settings.PrivateFiles)
 		if err != nil {
 			return err
 		}
@@ -622,6 +687,9 @@ func (o Command) Execute(action string, args []string, settings config.Settings)
 			return fmt.Errorf("invalid %s lookup response", action)
 		}
 		return json.NewEncoder(os.Stdout).Encode(rows[0])
+	}
+	if o.Format == "java" {
+		return c.javaHistory(os.Stdout, action, path, args)
 	}
 	var result json.RawMessage
 	if err := c.get(path, &result); err != nil {

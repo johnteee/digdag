@@ -22,7 +22,7 @@ func directorySettings(t *testing.T) config.Settings {
 
 func withStore(t *testing.T, settings config.Settings, use func(fixture)) {
 	t.Helper()
-	s, err := newServer(settings)
+	s, err := newServer(t.Context(), settings)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +35,7 @@ func withStore(t *testing.T, settings config.Settings, use func(fixture)) {
 
 func refuseStore(t *testing.T, settings config.Settings, reason string) {
 	t.Helper()
-	s, err := newServer(settings)
+	s, err := newServer(t.Context(), settings)
 	if err == nil {
 		s.journal.store.Close()
 		s.closeServices()
@@ -210,6 +210,43 @@ func TestInterruptedGeneratedTask(t *testing.T) {
 	}
 }
 
+func TestRemoteExecutorHistoryReadableButNotRunnable(t *testing.T) {
+	settings := directorySettings(t)
+	dir := t.TempDir()
+	out := filepath.Join(t.TempDir(), "wrong")
+	flow := fmt.Sprintf("+task: {sh>: 'touch %s', ecs: {task_definition_arn: example}}\n", out)
+	if err := os.WriteFile(filepath.Join(dir, "job.dig"), []byte(flow), 0600); err != nil {
+		t.Fatal(err)
+	}
+	data := packStored(t, dir)
+	withStore(t, settings, func(f fixture) {
+		w := f.request("projects?project=new&revision=v1", data)
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "ecs") {
+			t.Fatalf("accepted remote command: %d %s", w.Code, w.Body)
+		}
+	})
+	// Simulate an archive published before the guard. Replay must not
+	// invalidate older history, but it must never authorize a new dispatch.
+	appendRevision(t, settings.DatabaseDir, &published{Project: "old", Revision: "v1", Created: now(), Archive: data})
+	withStore(t, settings, func(f fixture) {
+		d := decode[definition](t, f.request("projects/1/workflows/job", nil), 200)
+		a := decode[attemptInfo](t, f.request("attempts", []byte(`{"workflowId":"`+string(d.ID)+`","sessionTime":"2016-01-01T00:00:00Z","params":{}}`)), 200)
+		f.finished(t, a, false)
+		rows := f.taskRows(t, a.ID)
+		if rows[1].State != "error" || !strings.Contains(fmt.Sprint(rows[1].Error.Get("message")), "ecs") {
+			t.Fatal(rows)
+		}
+	})
+	withStore(t, settings, func(f fixture) {
+		if rows := f.attempts(t); len(rows) != 1 || !rows[0].Done || rows[0].Success {
+			t.Fatal(rows)
+		}
+	})
+	if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("executed command from older archive: %v", err)
+	}
+}
+
 func TestRetryAndHookRecovery(t *testing.T) {
 	settings := directorySettings(t)
 	out := filepath.Join(t.TempDir(), "trace")
@@ -269,6 +306,101 @@ func TestRetryAndHookRecovery(t *testing.T) {
 						if r.ID != want.ID || r.FullName != want.FullName || r.State != want.State || r.StateParams != want.StateParams || r.RetryAt != nil {
 							t.Fatalf("task %d: %+v, want %+v", i, r, want)
 						}
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestDisabledEdgesAndHookHistory(t *testing.T) {
+	settings := directorySettings(t)
+	out := filepath.Join(t.TempDir(), "trace")
+	withStore(t, settings, func(f fixture) {
+		f.push(t, "demo", "one", `+a: {echo>: A}
++b: {_background: true, echo>: B}
++d: {_disable: true, _background: true, _export: {v: hidden}, fail>: ignored}
++g:
+  _parallel: {limit: 2}
+  +first: {echo>: first}
+  +off: {_disable: 1, _after: [+missing], +hidden: {fail>: ignored}}
+  +last:
+    _after: [+off]
+    _export: {_check: {+one: {sh>: 'printf A >> "$out"'}}}
+    _check: {+two: {sh>: 'printf B >> "$out"'}}
+    sh>: printf X >> "$out"
+`)
+		body := fmt.Appendf(nil, `{"workflowId":"1","sessionTime":"2016-01-01T00:00:00Z","params":{"out":%q}}`, out)
+		f.finished(t, decode[attemptInfo](t, f.request("attempts", body), 200), true)
+	})
+	withStore(t, settings, func(f fixture) {
+		rows := decode[struct{ Tasks []run.TaskState }](t, f.request("attempts/1/tasks", nil), 200).Tasks
+		checkEffects(t, out, "XAB")
+		if len(rows) != 11 || rows[3].FullName != "+job+d" || rows[6].FullName != "+job+g+off" {
+			t.Fatalf("unexpected graph: %+v", rows)
+		}
+		for _, r := range []run.TaskState{rows[3], rows[6]} {
+			if !r.Group || r.State != "success" || r.StartedAt != nil || r.Config.Get("_disable") != true || len(r.Config.Fields) != 1 || len(r.Export.Fields) != 0 {
+				t.Fatalf("disabled node was executed or retained hidden settings: %+v", r)
+			}
+		}
+		for _, edge := range []struct {
+			index int
+			want  string
+		}{
+			{3, rows[1].ID + "," + rows[2].ID}, {4, rows[3].ID}, {6, ""}, {7, rows[5].ID + "," + rows[6].ID}, {10, rows[9].ID},
+		} {
+			if strings.Join(rows[edge.index].Upstreams, ",") != edge.want {
+				t.Fatalf("wrong dependencies: %+v", rows[edge.index])
+			}
+		}
+		local, _ := rows[7].Config.Nested("_check")
+		exported, _ := rows[7].Export.Nested("_check")
+		if local == nil || exported == nil || !local.Has("+two") || local.Has("+one") || !exported.Has("+one") || exported.Has("+two") {
+			t.Fatal("the effective check replaced its source declarations")
+		}
+	})
+}
+
+func TestExportedRetryRecovery(t *testing.T) {
+	settings := directorySettings(t)
+	out := filepath.Join(t.TempDir(), "trace")
+	var a attemptInfo
+	var rows []run.TaskState
+	withStore(t, settings, func(f fixture) {
+		f.push(t, "demo", "one", `+g:
+  _export: {_retry: 1, _error: {sh>: 'printf H >> "$out"'}}
+  +write: {sh>: 'printf T >> "$out"; exit 7'}
++after: {sh>: 'printf X >> "$out"'}
+`)
+		body := fmt.Appendf(nil, `{"workflowId":"1","sessionTime":"2016-01-01T00:00:00Z","params":{"out":%q}}`, out)
+		a = decode[attemptInfo](t, f.request("attempts", body), 200)
+		f.finished(t, a, false)
+		rows = f.s.attempts[0].tasks.Snapshot()
+	})
+	checkEffects(t, out, "TTTTH")
+	if len(rows) != 7 || rows[1].StateParams.Count != 1 || rows[2].StateParams.Count != 1 || rows[4].StateParams.Count != 1 ||
+		rows[2].Config.Has("_retry") || rows[4].ID == rows[2].ID || rows[3].State != "blocked" {
+		t.Fatalf("incorrect retry generations: %+v", rows)
+	}
+	for _, tc := range []struct{ task, state, suffix string }{
+		{"+job+g+write", "retry_waiting", "TTTH"},
+		{"+job+g", "group_retry_waiting", "TTH"},
+		{"+job+g+write", "running", ""},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			dst, cut := forkTask(t, settings, rows, tc.task, tc.state)
+			before, err := os.ReadFile(out)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				withStore(t, dst, func(f fixture) {
+					f.finished(t, a, false)
+					checkEffects(t, out, string(before)+tc.suffix)
+					got := f.s.attempts[0].tasks.Snapshot()
+					if tc.state == "running" && got[cut].Error.Get("code") != "OUTCOME_UNKNOWN" {
+						t.Fatalf("lost ambiguous effect: %+v", got[cut])
 					}
 				})
 			}

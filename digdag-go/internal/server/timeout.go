@@ -45,7 +45,18 @@ type httpNotifier struct {
 	headers     http.Header
 }
 
-func parseTimeouts(props map[string]string, extended bool) (timeoutPolicy, error) {
+func parseTimeouts(props map[string]string, extended bool, allowed config.Endpoints) (timeoutPolicy, error) {
+	p, err := timeoutSettings(props, extended, allowed)
+	if err == nil && p.notify != nil && p.notify.mail != nil {
+		if path, ok := props["notification.mail.body_template_file"]; ok {
+			err = p.notify.mail.loadTemplate(path)
+		}
+	}
+	return p, err
+}
+
+// Validate sender settings without opening or evaluating the mail template.
+func timeoutSettings(props map[string]string, extended bool, allowed config.Endpoints) (timeoutPolicy, error) {
 	p := timeoutPolicy{attempt: defaultAttemptTTL, task: defaultTaskTTL, interval: defaultReapInterval}
 	kind := props["notification.type"]
 	n := notifier{retries: 10, minWait: time.Second, maxWait: 30 * time.Second, timeout: 30 * time.Second}
@@ -136,7 +147,7 @@ func parseTimeouts(props map[string]string, extended bool) (timeoutPolicy, error
 			return p, errors.New("HTTP notifications require notification.http.url")
 		}
 	case "mail":
-		m, err := newMailNotifier(mail, extended)
+		m, err := newMailNotifier(mail, extended, allowed)
 		if err != nil {
 			return p, err
 		}

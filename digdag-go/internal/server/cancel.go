@@ -32,8 +32,15 @@ func (s *server) kill(r *http.Request) (any, error) {
 // Lock order is site -> attempt -> journal, also used by require>. A delayed
 // backfill has no tasks to flag. Never signal a dependent or a whole session.
 func (s *server) cancel(a *attempt, cutoff time.Time) ([]string, bool, error) {
+	if a.tasks == nil {
+		return nil, false, nil
+	}
 	stop := s.executing[a]
-	if stop == nil {
+	// A disabled executor never starts the attempt, and a disabled local
+	// agent never finishes a queued task. Java still records the kill
+	// request and leaves the attempt running.
+	hold := s.settings.DisableExecutor || s.settings.DisableLocalAgent
+	if stop == nil && !hold {
 		return nil, false, nil
 	}
 	ids, ok, err := a.tasks.RequestCancel(cutoff, func() error {
@@ -41,7 +48,9 @@ func (s *server) cancel(a *attempt, cutoff time.Time) ([]string, bool, error) {
 	})
 	if ok {
 		a.info.CancelRequested = true
-		stop()
+		if stop != nil && !s.settings.DisableLocalAgent {
+			stop()
+		}
 	}
 	return ids, ok, err
 }

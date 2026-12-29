@@ -1,0 +1,21 @@
+# Java ZoneId EST5EDT/CST6CDT/MST7MDT/PST8PDT on JDK 15, not city histories.
+Rule US 1918 1919 - Mar Sun>=25 2:00 1:00 D
+Rule US 1918 1919 - Oct Sun>=25 2:00 0 S
+Rule US 1942 only - Feb 9 2:00 1:00 W
+Rule US 1945 only - Sep 30 2:00 0 S
+Rule US 1967 1973 - Apr Sun>=24 2:00 1:00 D
+Rule US 1967 1973 - Oct Sun>=25 2:00 0 S
+Rule US 1974 only - Jan 6 2:00 1:00 D
+Rule US 1974 only - Oct 27 2:00 0 S
+Rule US 1975 only - Feb 23 2:00 1:00 D
+Rule US 1975 only - Oct 26 2:00 0 S
+Rule US 1976 1986 - Apr Sun>=24 2:00 1:00 D
+Rule US 1976 1986 - Oct Sun>=25 2:00 0 S
+Rule US 1987 2006 - Apr Sun>=1 2:00 1:00 D
+Rule US 1987 2006 - Oct Sun>=25 2:00 0 S
+Rule US 2007 max - Mar Sun>=8 2:00 1:00 D
+Rule US 2007 max - Nov Sun>=1 2:00 0 S
+Zone EST5EDT -5:00 US E%sT
+Zone CST6CDT -6:00 US C%sT
+Zone MST7MDT -7:00 US M%sT
+Zone PST8PDT -8:00 US P%sT

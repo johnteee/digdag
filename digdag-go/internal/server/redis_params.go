@@ -22,7 +22,7 @@ type redisParams struct {
 	tls               *tls.Config
 }
 
-func newRedisParams(settings map[string]string) (*paramServer, error) {
+func newRedisParams(settings map[string]string, allowed config.Endpoints) (*paramServer, error) {
 	for key := range settings {
 		switch key {
 		case "type", "host", "port", "password", "ssl":
@@ -33,8 +33,6 @@ func newRedisParams(settings map[string]string) (*paramServer, error) {
 	host := settings["host"]
 	if host == "localhost" {
 		host = "127.0.0.1"
-	} else if !loopback(host) {
-		return nil, errors.New("param_server.host must be loopback or localhost")
 	}
 	port := "6379"
 	if raw, ok := settings["port"]; ok {
@@ -43,6 +41,14 @@ func newRedisParams(settings map[string]string) (*paramServer, error) {
 			return nil, errors.New("invalid param_server.port")
 		}
 		port = strconv.FormatUint(n, 10)
+	}
+	if !loopback(host) {
+		if !allowed.Allows(host, port) {
+			return nil, errors.New("param_server.host must be loopback or localhost, or an explicitly allowed Redis endpoint")
+		}
+		if settings["ssl"] != "true" {
+			return nil, errors.New("remote Redis requires param_server.ssl=true")
+		}
 	}
 	password, auth := settings["password"]
 	if auth && password == "" {
@@ -63,12 +69,17 @@ func newRedisParams(settings map[string]string) (*paramServer, error) {
 
 func (r *redisParams) operate(ctx context.Context, task *workflow.Task, all *config.Object) (*config.Object, error) {
 	const timeout = 2 * time.Second
-	d := &net.Dialer{Timeout: timeout}
-	dial := d.DialContext
-	if r.tls != nil {
-		dial = (&tls.Dialer{NetDialer: d, Config: r.tls}).DialContext
+	deadline, cancel := context.WithTimeout(ctx, timeout)
+	socket, err := dialService(deadline, r.address)
+	if err == nil && r.tls != nil {
+		secure := tls.Client(socket, r.tls)
+		err = secure.HandshakeContext(deadline)
+		if err != nil {
+			socket.Close()
+		}
+		socket = secure
 	}
-	socket, err := dial(ctx, "tcp", r.address)
+	cancel()
 	if err != nil {
 		return nil, errors.New("param_server Redis connection failed; check settings and TLS")
 	}

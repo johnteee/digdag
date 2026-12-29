@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/treasure-data/digdag/digdag-go/internal/config"
-	"github.com/treasure-data/digdag/digdag-go/internal/schedule"
 )
 
 // Workdir is relative to the project, not to a previous worker's directory.
@@ -36,6 +35,16 @@ func Workdir(project string, params *config.Object) (string, error) {
 // Call loads a definition, not a new session. Keep the unevaluated task
 // bodies in the result so recovery never consults a later project revision.
 func Call(project, dir string, params *config.Object) (*config.Object, error) {
+	return call(project, dir, params, false)
+}
+
+// CallStored reads a callee from an archive revision accepted before the
+// current timezone rules. Fresh publications still use Call.
+func CallStored(project, dir string, params *config.Object) (*config.Object, error) {
+	return call(project, dir, params, true)
+}
+
+func call(project, dir string, params *config.Object, stored bool) (*config.Object, error) {
 	name, ok := params.Get("_command").(string)
 	if !ok || name == "" || filepath.IsAbs(name) || !filepath.IsLocal(filepath.Join(dir, name)) {
 		return nil, errors.New("call> expects a workflow inside the project")
@@ -58,7 +67,7 @@ func Call(project, dir string, params *config.Object) (*config.Object, error) {
 	if base == "." && dir == "" {
 		base = ""
 	}
-	return callBody(body.Without("schedule").Without("sla"), base)
+	return callBody(body.Without("schedule").Without("sla"), base, stored)
 }
 
 // HTTPCall resolves includes as if the response lived in the caller's
@@ -77,33 +86,26 @@ func HTTPCall(project string, params *config.Object, content string, isJSON bool
 	if err := validateFile(body, true); err != nil {
 		return nil, err
 	}
-	export, err := body.Nested("_export")
-	if err != nil {
-		return nil, err
-	}
-	if export != nil && len(export.Fields) == 0 {
-		body = body.Without("_export")
-	}
 	if dir == "." {
 		dir = ""
 	}
-	return callBody(body, dir)
+	return callBody(body, dir, false)
 }
 
-func callBody(body *config.Object, base string) (*config.Object, error) {
-	if body.Has("timezone") {
-		zone, _ := body.Get("timezone").(string)
-		if _, err := schedule.Location(zone); err != nil {
-			return nil, err
-		}
+func callBody(body *config.Object, base string, stored bool) (*config.Object, error) {
+	if _, err := timezone(body.Get("timezone"), stored); err != nil {
+		return nil, err
 	}
 	// A callee never changes the clock of the enclosing session.
 	body = body.Without("timezone")
+	export, err := taskExport(body)
+	if err != nil {
+		return nil, err
+	}
+	if export == nil {
+		body = body.Without("_export")
+	}
 	if base != "" {
-		export, err := body.Nested("_export")
-		if err != nil {
-			return nil, err
-		}
 		export = config.Merge(export)
 		if export.Has("_workdir") {
 			extra, ok := export.Get("_workdir").(string)

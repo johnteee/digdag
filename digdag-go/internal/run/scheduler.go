@@ -38,6 +38,7 @@ type scheduler struct {
 	monitor   []step                 // separate storage: running workers hold pointers into root.children
 	delayed   []*step                // latest deadline first
 	retries   map[*workflow.Task]int // local session only
+	revision  string
 	remaining int
 	failures  []error
 	stateErr  error
@@ -145,11 +146,17 @@ func (q *scheduler) expand(n *step, tasks []*workflow.Task) []step {
 
 func (q *scheduler) reserve(tasks []*workflow.Task) error {
 	size := treeSize(tasks)
-	if size > q.remaining {
+	if size > 0 && size > q.remaining {
 		return fmt.Errorf("Too many tasks. Remaining: %d, Adding: %d", q.remaining, size)
 	}
 	q.remaining -= size
 	return nil
+}
+
+// Java inserts SLA monitor and failure-alert rows without a limit check, but
+// every later generated task counts them. The count may go negative.
+func (q *scheduler) charge(tasks []*workflow.Task) {
+	q.remaining -= treeSize(tasks)
 }
 
 // A successful command is not yet a successful producer. Commit its output
@@ -292,6 +299,7 @@ func (q *scheduler) handle(n *step) bool {
 		if alert {
 			e.State = "failing"
 			tasks = append(tasks, n.task.FailureAlert())
+			q.charge(tasks)
 		}
 		if n.task.OnError != nil {
 			base, _ := n.task.OnError.Nested("_export") // validated during compilation
@@ -311,6 +319,9 @@ func (q *scheduler) handle(n *step) bool {
 			handler, err := n.task.ErrorTask(export)
 			if err == nil {
 				err = q.reserve([]*workflow.Task{handler})
+				if err != nil && q.attempt != nil {
+					Logf(LogWarn, "Failed to add error tasks because of task limit: %v", err)
+				}
 			}
 			if err != nil {
 				n.failure = errors.Join(n.failure, err)
@@ -386,6 +397,10 @@ func (q *scheduler) complete(n *step) {
 	for {
 		if q.stateErr = q.publish(n); q.stateErr != nil {
 			return
+		}
+		if q.retries != nil && n.task.Local != nil {
+			// A later group generation gets a fresh operator invocation.
+			delete(q.retries, n.task)
 		}
 		parent := n.parent
 		if parent == nil {
@@ -577,6 +592,7 @@ func (q *scheduler) run(ctx context.Context, plan workflow.Plan, settings config
 						continue
 					}
 				}
+				q.charge(sla.Tasks)
 				q.monitor = q.expand(root, sla.Tasks)
 			}
 			if len(queued) > 0 {

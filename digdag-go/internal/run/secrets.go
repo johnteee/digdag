@@ -1,8 +1,10 @@
 package run
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
+	"html"
 	"os"
 	"regexp"
 	"slices"
@@ -61,13 +63,16 @@ func (key secretNotFound) Error() string { return "Secret not found for key: '" 
 // taskSecrets carries what OperatorManager.callExecutor prepares before an
 // operator starts. Neither contains a secret value.
 type taskSecrets struct {
-	mounts *config.Object // _secrets, for the sh> script only
+	mounts *config.Object // _secrets, for sh> scripts and HTTP requests only
 	env    []envTemplate  // the task's own _env, converted to text
 }
 
 type envTemplate struct{ name, text string }
 
-var mountNamespace = map[string]string{"pg": "pg", "mail": "mail", "s3_wait": "aws"}
+var mountNamespace = map[string]string{
+	"pg": "pg", "mail": "mail", "s3_wait": "aws", "gcs_wait": "gcp",
+	"bq": "gcp", "bq_load": "gcp", "bq_extract": "gcp", "bq_ddl": "gcp",
+}
 
 // prepareSecrets removes _secrets from the operator's parameters (and from
 // input.json). Like Java, these configuration errors are never retried.
@@ -79,7 +84,7 @@ func prepareSecrets(task *workflow.Task, all *config.Object) (taskSecrets, *conf
 			return t, nil, err
 		}
 		all = all.Without("_secrets")
-		if task.Operator == "sh" {
+		if op := task.Operator; op == "sh" || op == "http" || op == "http_call" {
 			t.mounts = mounts
 		} else if ns := mountNamespace[task.Operator]; ns != "" && mounts.Has(ns) {
 			return t, nil, fmt.Errorf("%s> does not support _secrets mounts for %s.* secrets", task.Operator, ns)
@@ -174,6 +179,104 @@ func remount(mounts *config.Object, key string, log TaskLog) (string, error) {
 		return "", fmt.Errorf("Illegal value in _secrets: %s", text)
 	}
 	return key, nil
+}
+
+// requestSecrets reads the secrets of one HTTP request and remembers them, so
+// that a log or an error never repeats a value. Java hides only the URL, and
+// only if the reference is in the URL itself.
+type requestSecrets struct {
+	lookup func(key string) (string, error)
+	used   bool // Trust decisions must not depend on the set of redaction patterns.
+	values []string
+	mask   *strings.Replacer
+}
+
+func (s *requestSecrets) get(key string) (string, error) {
+	value, err := s.lookup(key)
+	if err == nil {
+		s.used = true
+		s.hide(value)
+	}
+	return value, err
+}
+
+func (s *requestSecrets) Format(text string) (string, error) {
+	if strings.IndexByte(text, 0) >= 0 {
+		return "", errors.New("HTTP request contains a NUL byte")
+	}
+	return formatSecrets(text, s.get)
+}
+
+func (s *requestSecrets) Optional(key string) (string, bool, error) {
+	value, err := s.get(key)
+	if _, missing := err.(secretNotFound); missing {
+		return "", false, nil
+	}
+	return value, err == nil, err
+}
+
+func (s *requestSecrets) hide(value string) {
+	if value != "" {
+		s.values = append(s.values, value)
+		s.mask = nil
+	}
+}
+
+// redact masks each value as it was sent or as a server usually repeats it:
+// plain or escaped for a URL, JSON or HTML. The longest form wins.
+func (s *requestSecrets) redact(text string) string {
+	if len(s.values) == 0 {
+		return text
+	}
+	if s.mask == nil {
+		var forms []string
+		for _, v := range s.values {
+			quoted, _ := config.JSON(v)
+			escaped := html.EscapeString(v)
+			forms = append(forms, v, quoted[1:len(quoted)-1], escaped)
+			// The peer can echo the exact request or re-encode it as Go JSON.
+			if strings.Contains(quoted, `\u`) {
+				wire, _ := config.OperatorJSON(v)
+				if wire != quoted {
+					forms = append(forms, wire[1:len(wire)-1])
+				}
+			}
+			// Most other libraries name the quote; Python numbers the apostrophe in hex.
+			escaped = strings.ReplaceAll(escaped, "&#34;", "&quot;")
+			forms = append(forms, escaped, strings.ReplaceAll(escaped, "&#39;", "&#x27;"))
+			forms = append(forms, workflow.HTTPEscapes(v)...)
+			if latin1, ok := latin1Form(v); ok {
+				forms = append(forms, latin1)
+			}
+		}
+		slices.SortStableFunc(forms, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+		pairs := make([]string, 0, 2*len(forms))
+		for _, form := range forms {
+			pairs = append(pairs, form, "***")
+		}
+		s.mask = strings.NewReplacer(pairs...)
+	}
+	return s.mask.Replace(text)
+}
+
+// latin1Form is the header bytes writeHeader sends for a value that is not
+// already those bytes. A server may echo them unchanged.
+func latin1Form(text string) (string, bool) {
+	var b []byte
+	changed := false
+	for _, r := range text {
+		if r > 0xff {
+			return "", false
+		}
+		if r >= 0x80 {
+			changed = true
+		}
+		b = append(b, byte(r))
+	}
+	if !changed {
+		return "", false
+	}
+	return string(b), true
 }
 
 // privilegedEnv follows CommandOperators.collectEnvironmentVariables:

@@ -15,6 +15,17 @@ import (
 // Parse preserves the server's stricter unused-key check. Java's local run
 // also accepts explicit factory arguments which a project push rejects.
 func Parse(obj *config.Object, zone *time.Location, server bool) (*Calendar, error) {
+	return parse(obj, zone, server, true)
+}
+
+// Validate applies the same rules without printing user-supplied keys in
+// the compatibility report.
+func Validate(obj *config.Object, zone *time.Location, server bool) error {
+	_, err := parse(obj, zone, server, false)
+	return err
+}
+
+func parse(obj *config.Object, zone *time.Location, server, warn bool) (*Calendar, error) {
 	c := &Calendar{zone: zone}
 	var kind string
 	var command any
@@ -60,7 +71,9 @@ func Parse(obj *config.Object, zone *time.Location, server bool) (*Calendar, err
 			if server {
 				return nil, unusedKey(f.Key, obj)
 			}
-			fmt.Fprintf(os.Stderr, "Parameter '%s' is not used at schedule.\n", f.Key)
+			if warn {
+				fmt.Fprintf(os.Stderr, "Parameter '%s' is not used at schedule.\n", f.Key)
+			}
 		}
 	}
 	if kind == "" || command == nil {
@@ -199,25 +212,42 @@ func unusedKey(key string, obj *config.Object) error {
 	return errors.New(message)
 }
 
-var durationPattern = regexp.MustCompile(`(?i)^\s*(?:(\d+)\s*d)?\s*(?:(\d+)\s*h)?\s*(?:(\d+)\s*m)?\s*(?:(\d+)\s*s)?\s*$`)
+// Java's CASE_INSENSITIVE and \s are ASCII-only. Go's (?i)s also matches ſ.
+var durationPattern = regexp.MustCompile(`^[\s\v]*(?:(\d+)[\s\v]*[dD])?[\s\v]*(?:(\d+)[\s\v]*[hH])?[\s\v]*(?:(\d+)[\s\v]*[mM])?[\s\v]*(?:(\d+)[\s\v]*[sS])?[\s\v]*$`)
 
 // ParseDuration accepts Digdag's ordered whole days, hours, minutes and seconds.
 func ParseDuration(key, text string) (time.Duration, error) {
-	parts := durationPattern.FindStringSubmatch(text)
-	invalid := fmt.Errorf("%s requires a duration such as 1h 30m", key)
-	if parts == nil || strings.TrimSpace(text) == "" {
-		return 0, invalid
+	ms, err := ParseDurationMillis(key, text)
+	if err != nil {
+		return 0, err
 	}
-	var d time.Duration
-	for i, unit := range [...]time.Duration{24 * time.Hour, time.Hour, time.Minute, time.Second} {
+	if ms > (1<<63-1)/int64(time.Millisecond) {
+		return 0, invalidDuration(key)
+	}
+	return time.Duration(ms) * time.Millisecond, nil
+}
+
+func invalidDuration(key string) error {
+	return fmt.Errorf("%s requires a duration such as 1h 30m", key)
+}
+
+// ParseDurationMillis keeps Java's millisecond range for polling deadlines
+// that are compared with elapsed time, never scheduled as one Go timer.
+func ParseDurationMillis(key, text string) (int64, error) {
+	parts := durationPattern.FindStringSubmatch(text)
+	if parts == nil || strings.TrimSpace(text) == "" {
+		return 0, invalidDuration(key)
+	}
+	var ms int64
+	for i, unit := range [...]int64{86400000, 3600000, 60000, 1000} {
 		if parts[i+1] == "" {
 			continue
 		}
 		n, err := strconv.ParseInt(parts[i+1], 10, 64)
-		if err != nil || n > int64((1<<63-1-d)/unit) {
-			return 0, invalid
+		if err != nil || n > (1<<63-1-ms)/unit {
+			return 0, invalidDuration(key)
 		}
-		d += time.Duration(n) * unit
+		ms += n * unit
 	}
-	return d, nil
+	return ms, nil
 }

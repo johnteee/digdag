@@ -3,10 +3,7 @@ package server
 import (
 	"errors"
 	"net/http"
-	"strconv"
 	"time"
-
-	"github.com/treasure-data/digdag/digdag-go/internal/schedule"
 )
 
 // Session timestamps keep their workflow offset, including +00:00. Run and
@@ -57,14 +54,13 @@ func (s *server) getSchedule(r *http.Request) (any, error) {
 }
 
 func (s *server) listSchedules(r *http.Request) (any, error) {
-	q := r.URL.Query()
-	var last int
-	if raw := q.Get("last_id"); raw != "" {
-		n, err := strconv.Atoi(raw)
-		if err != nil || n < 0 {
-			return nil, errors.New("invalid last_id")
-		}
-		last = n
+	q, err := lookupQuery(r)
+	if err != nil {
+		return nil, err
+	}
+	last, err := pageOffset(q, len(s.schedules), 32, false)
+	if err != nil {
+		return nil, err
 	}
 	project := r.PathValue("id")
 	rows := []scheduleInfo{}
@@ -90,20 +86,6 @@ func (s *server) listSchedules(r *http.Request) (any, error) {
 		rows = append(rows, row.info())
 	}
 	return scheduleList{rows}, nil
-}
-
-func localOrInstant(raw string, zone *time.Location) (time.Time, error) {
-	if t, err := time.Parse(time.RFC3339, raw); err == nil {
-		return t.In(zone), nil
-	}
-	if len(raw) == 16 {
-		raw += ":00"
-	}
-	wall, err := time.Parse("2006-01-02T15:04:05", raw)
-	if err != nil {
-		return time.Time{}, errors.New("expected an ISO local time or instant")
-	}
-	return schedule.LocalTime(wall, zone), nil
 }
 
 func (s *server) disable(r *http.Request) (any, error) {
@@ -137,10 +119,11 @@ func (s *server) enable(r *http.Request) (any, error) {
 	if req.SkipSchedule {
 		at := time.Now()
 		if req.NextTime != nil {
-			at, err = localOrInstant(*req.NextTime, row.def.flow.Location)
+			input, err := parseISOTime(*req.NextTime, workflowTime)
 			if err != nil {
 				return nil, err
 			}
+			at = input.in(row.def.flow.Location)
 		}
 		if err := row.advance(at, 0, nil); err != nil {
 			return nil, err
@@ -152,9 +135,9 @@ func (s *server) enable(r *http.Request) (any, error) {
 
 type skipRequest struct {
 	Count       *int       `json:"count,omitempty"`
-	FromTime    *time.Time `json:"fromTime,omitempty"`
+	FromTime    apiInstant `json:"fromTime,omitzero"`
 	NextTime    *string    `json:"nextTime,omitempty"`
-	NextRunTime *time.Time `json:"nextRunTime,omitempty"`
+	NextRunTime apiInstant `json:"nextRunTime,omitzero"`
 	DryRun      *bool      `json:"dryRun"`
 }
 
@@ -163,8 +146,16 @@ func (s *server) skip(r *http.Request) (any, error) {
 	if err := readJSON(r, &req); err != nil {
 		return nil, err
 	}
-	if req.DryRun == nil || req.NextTime == nil && (req.Count == nil || req.FromTime == nil) {
+	if req.DryRun == nil || req.NextTime == nil && (req.Count == nil || req.FromTime.IsZero()) {
 		return nil, errors.New("dryRun and either nextTime or (fromTime and count) are required")
+	}
+	var input localOrInstant
+	if req.NextTime != nil {
+		var err error
+		input, err = parseISOTime(*req.NextTime, workflowTime)
+		if err != nil {
+			return nil, err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -175,15 +166,12 @@ func (s *server) skip(r *http.Request) (any, error) {
 	var at time.Time
 	var count int
 	if req.NextTime != nil {
-		at, err = localOrInstant(*req.NextTime, row.def.flow.Location)
-		if err != nil {
-			return nil, err
-		}
+		at = input.in(row.def.flow.Location)
 	} else {
-		at, count = *req.FromTime, *req.Count
+		at, count = *req.FromTime.Time, *req.Count
 	}
 	preview := *row
-	if err := preview.advance(at, count, req.NextRunTime); err != nil {
+	if err := preview.advance(at, count, req.NextRunTime.Time); err != nil {
 		return nil, err
 	}
 	if !*req.DryRun {

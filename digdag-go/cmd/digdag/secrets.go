@@ -24,6 +24,7 @@ const secretsUsage = `Usage: digdag-go secrets (--local | --project NAME) [--set
   --delete KEY     A missing key is not an error
   --local          $DIGDAG_CONFIG_HOME/secrets (default ~/.config/digdag/secrets) for run
   --project NAME   Project secrets on a server: -e URL, -c FILE, -H KEY=VALUE, -X KEY=VALUE
+                   --basic-auth USER:PASSWORD (visible in process listings; prefer a private -c file)
   --disable-version-check  Skip the project server compatibility check`
 
 // Secrets.java: options as in JCommander, then every value is read and
@@ -41,6 +42,10 @@ func (in *remoteOptions) secretsCommand(args []string) error {
 		case arg == "--help" || arg == "-h":
 			fmt.Println(secretsUsage)
 			return nil
+		case isLogFlag(arg):
+			if err := in.logs.take(arg, &args); err != nil {
+				return err
+			}
 		case arg == "--local":
 			local = true
 		case arg == "--disable-version-check":
@@ -64,7 +69,7 @@ func (in *remoteOptions) secretsCommand(args []string) error {
 			args = args[n:]
 		case strings.HasPrefix(arg, "-X") && len(arg) > 2:
 			in.Properties = append(in.Properties, arg[2:])
-		case arg == "-X" || arg == "-H" || arg == "--header" || values[arg] != nil:
+		case arg == "-X" || arg == "-H" || arg == "--header" || arg == "--basic-auth" || values[arg] != nil:
 			if len(args) == 0 || args[0] == "" || strings.HasPrefix(args[0], "-") {
 				return fmt.Errorf("%s requires a value", arg)
 			}
@@ -74,7 +79,7 @@ func (in *remoteOptions) secretsCommand(args []string) error {
 			case arg == "-X":
 				in.Properties = append(in.Properties, value)
 			case dst == nil:
-				if err := in.addHeader(value); err != nil {
+				if err := in.addHeader(arg, value, true); err != nil {
 					return err
 				}
 			case seen[dst]:
@@ -84,7 +89,7 @@ func (in *remoteOptions) secretsCommand(args []string) error {
 				*dst = value
 			}
 		case strings.HasPrefix(arg, "-"):
-			return fmt.Errorf("unsupported secrets option: %s", arg)
+			return errors.New("unsupported secrets option")
 		default:
 			return errors.New("secrets takes no positional arguments\n" + secretsUsage)
 		}
@@ -97,6 +102,8 @@ func (in *remoteOptions) secretsCommand(args []string) error {
 		return errors.New("Please specify only one of --local or --project")
 	case !local && project == "":
 		return errors.New("Please specify either --project or --local")
+	case local && in.headers["Authorization"] != "":
+		return errors.New("Authorization is only for --project")
 	}
 	read := func() ([]server.Secret, []string, error) {
 		if len(del) == 0 {
@@ -118,11 +125,30 @@ func (in *remoteOptions) secretsCommand(args []string) error {
 		}
 		return nil, del, nil
 	}
+	var settings config.Settings
 	if !local {
-		settings, err := in.settings("client")
+		var err error
+		settings, err = in.settings("client")
 		if err != nil {
 			return err
 		}
+	}
+	var files []string
+	if in.logs.dest != "" && in.logs.dest != "-" {
+		for _, arg := range set {
+			if !strings.HasPrefix(arg, "@") {
+				_, arg, _ = strings.Cut(arg, "=")
+			}
+			if file, ok := strings.CutPrefix(arg, "@"); ok && arg != "@-" {
+				files = append(files, file)
+			}
+		}
+	}
+	if err := in.logs.open(in.Inputs, settings, files...); err != nil {
+		return err
+	}
+	defer in.logs.close()
+	if !local {
 		return server.Command{ReadSecrets: read}.Execute("secrets", []string{project}, settings)
 	}
 	secrets, _, err := read()

@@ -65,7 +65,6 @@ type Attempt struct {
 	order    []*record
 	reuse    Reuse
 	slaFired bool
-	exempt   int // monitor and failure-alert rows, outside the normal task budget
 	unknown  bool
 	canceled bool // guarded by mu, also fences starts and generated work
 }
@@ -84,6 +83,9 @@ type RootBlock struct {
 	TaskBlock
 	SLAAt        *time.Time `json:",omitempty"`
 	FailureAlert bool       `json:",omitempty"`
+	// Older attempts copied spent operator retries into the next generation.
+	// Reopening one must not authorize an additional execution.
+	FreshOperatorRetries bool `json:",omitempty"`
 }
 
 func (a *Attempt) allocate(count int) TaskBlock {
@@ -95,6 +97,7 @@ func NewAttempt(flow workflow.Workflow, reuse Reuse, ids *atomic.Int64, initial 
 	if initial.Count == 0 {
 		initial.TaskBlock = a.allocate(flow.Root.Size())
 		initial.FailureAlert = true
+		initial.FreshOperatorRetries = true
 	}
 	a.Initial = initial
 	a.register(flow.Root, nil, nil, initial.Base, initial.At, false)
@@ -103,7 +106,7 @@ func NewAttempt(flow workflow.Workflow, reuse Reuse, ids *atomic.Int64, initial 
 
 func (a *Attempt) register(t *workflow.Task, parent *record, siblings []*workflow.Task, base int64, at time.Time, copied bool) {
 	r := &record{index: len(a.order), task: t, TaskState: TaskState{ID: strconv.FormatInt(base+int64(len(a.order))+1, 10), FullName: t.FullName, Group: t.Local == nil,
-		Config: config.Merge(t.Local), Export: config.Merge(t.Export), Store: &config.Object{}, Error: &config.Object{},
+		Config: config.Merge(t.Local, t.Controls), Export: config.Merge(t.Export), Store: &config.Object{}, Error: &config.Object{},
 		Upstreams: make([]string, len(t.Upstream)), State: "blocked", UpdatedAt: at}, staticExport: t.Export}
 	if parent != nil {
 		r.parent = parent
@@ -111,18 +114,12 @@ func (a *Attempt) register(t *workflow.Task, parent *record, siblings []*workflo
 		for i, j := range t.Upstream {
 			r.Upstreams[i] = a.rows[siblings[j]].ID
 		}
+	} else if r.Group {
+		// Admission plans the root even when the executor loop is disabled.
+		r.State = "planned"
 	}
 	if t.Export != nil {
 		r.Config.Set("_export", t.Export)
-	}
-	if t.RetrySpec != nil {
-		r.Config.Set("_retry", t.RetrySpec)
-	}
-	if t.Check != nil {
-		r.Config.Set("_check", t.Check)
-	}
-	if t.OnError != nil {
-		r.Config.Set("_error", t.OnError)
 	}
 	// A fetched definition exposes its schedule and SLA on ^sub, not on
 	// the caller or its check. Only the independent root runs those rules.
@@ -141,9 +138,11 @@ func (a *Attempt) register(t *workflow.Task, parent *record, siblings []*workflo
 	}
 	r.copied = copied
 	if previous := a.rows[t]; previous != nil {
-		// An outer group retry copies the inner task's consumed budget.
-		// Its previous ID, terminal state and dependencies remain in order.
-		r.StateParams.Count = previous.StateParams.Count
+		// A copied group keeps its consumed budget. A new invocation of
+		// an operator starts fresh, even if it previously generated tasks.
+		if r.Group || !a.Initial.FreshOperatorRetries {
+			r.StateParams.Count = previous.StateParams.Count
+		}
 	} else if old := a.reuse[t.FullName]; old != nil && !copied {
 		r.Config, r.staticExport = old.Config, old.staticExport
 		r.Export, r.Store = old.Export, old.Store
@@ -168,6 +167,11 @@ func (a *Attempt) Snapshot() []TaskState {
 	rows := make([]TaskState, len(a.order))
 	for i, r := range a.order {
 		rows[i] = r.TaskState
+		if p := r.StateParams.PollState; p != nil && (p.QueryTarget != "" || p.Job != nil) {
+			public := *p
+			public.QueryTarget, public.Job = "", nil
+			rows[i].StateParams.PollState = &public
+		}
 		// Java exposes a dispatched task as running before an agent takes it.
 		if rows[i].State == "queued" {
 			rows[i].State = "running"
@@ -295,6 +299,11 @@ func (a *Attempt) apply(r *record, e TaskEvent, children []*workflow.Task) {
 		if r.StartedAt == nil {
 			at := e.At
 			r.StartedAt = &at
+			// The first dispatch also plans its enclosing groups. Derive
+			// this on replay too, without starting a task timer for a group.
+			for p := r.parent; p != nil && p.Group && p.State == "blocked"; p = p.parent {
+				p.State, p.UpdatedAt = "planned", e.At
+			}
 		}
 		if previous == "retry_waiting" || previous == "group_retry_waiting" {
 			r.followups, r.result = nil, taskResult{}
@@ -313,12 +322,8 @@ func (a *Attempt) apply(r *record, e TaskEvent, children []*workflow.Task) {
 		// The monitor may fire during a group retry wait or an error
 		// handler. It doesn't complete the root or consume its retry.
 		a.slaFired = true
-		a.exempt += e.Block.Count
 	case "handling", "failing":
 		r.State, r.handlers = "planned", children
-		if e.State == "failing" {
-			a.exempt++
-		}
 	case "error":
 		// Old journals don't have separate group events. Propagate only
 		// through ancestors whose outcome is already irrevocable.
@@ -359,6 +364,20 @@ func (a *Attempt) apply(r *record, e TaskEvent, children []*workflow.Task) {
 			a.register(child, r, children, base, e.Block.At, r.copied || r.StateParams.Count != 0)
 		}
 	}
+}
+
+// Use the registered export, which can come from a reused group in a
+// different revision. Replay must not evaluate a policy expression.
+func (r *record) hasRetryPolicy() bool {
+	if r.task.Local != nil && r.task.Local.Has("_retry") {
+		return true
+	}
+	for ; r != nil; r = r.parent {
+		if r.staticExport != nil && r.staticExport.Has("_retry") {
+			return true
+		}
+	}
+	return false
 }
 
 // Restore replays only data into the pinned revision. It never evaluates a
@@ -422,7 +441,7 @@ func (a *Attempt) Restore(e TaskEvent) error {
 			return invalid
 		}
 	case "retry_waiting":
-		if r.State != "running" || e.Poll == nil && r.task.RetrySpec == nil {
+		if r.State != "running" || e.Poll == nil && !r.hasRetryPolicy() {
 			return invalid
 		}
 	case "group_retry_waiting":
@@ -454,6 +473,13 @@ func (a *Attempt) Restore(e TaskEvent) error {
 // Close all such tasks before any other work can run in a recovered attempt.
 func (a *Attempt) interrupted() error {
 	for _, r := range a.order {
+		// No insert is possible before the reservation. After a receipt
+		// only a status GET can be re-entered. Fence the gap between them.
+		if bqJobOperator(r.task.Operator) {
+			if p := r.StateParams.PollState; p == nil || p.Job.Submitted {
+				continue
+			}
+		}
 		// Waits have no external effects and require commits child admission
 		// with the parent's next poll. HTTP can already have reached its peer.
 		if r.State == "running" && r.task.Operator != "require" && r.task.Operator != "wait" {
@@ -490,6 +516,6 @@ func (a *Attempt) Execute(ctx context.Context, settings config.Settings, when ti
 			return errors.New("workflow failed")
 		}
 	}
-	q := scheduler{host: host, session: &session{time: when}, attempt: a, ready: []*step{{task: root, params: settings.Params}}, remaining: settings.MaxWorkflowTasks - len(a.order) + a.exempt}
+	q := scheduler{host: host, session: &session{time: when}, attempt: a, revision: settings.Revision, ready: []*step{{task: root, params: settings.Params}}, remaining: settings.MaxWorkflowTasks - len(a.order)}
 	return q.run(ctx, workflow.Plan{}, settings, a.flow.SLA, a.Initial.SLAAt)
 }

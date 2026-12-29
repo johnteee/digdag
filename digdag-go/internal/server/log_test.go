@@ -41,6 +41,32 @@ func (f fixture) logText(t *testing.T, attempt string, h logFile, live bool) str
 	return string(data)
 }
 
+func checkLogFileBinding(t *testing.T, f fixture, h logFile) {
+	t.Helper()
+	for _, prefix := range []string{h.FileName[:len(h.FileName)-len(logSuffix)], h.FileName} {
+		files := f.logs(t, "1", prefix)
+		if len(files) != 1 || files[0].FileName != h.FileName || files[0].TaskName != h.TaskName {
+			t.Fatalf("log prefix %q returned %+v", prefix, files)
+		}
+	}
+	path := "logs/1/files/" + url.PathEscape(h.FileName)
+	original := f.request(path, nil)
+	for _, suffix := range []string{";", ";tag=1;v=%2F/"} {
+		w := f.request(path+suffix, nil)
+		if w.Code != 200 || !bytes.Equal(w.Body.Bytes(), original.Body.Bytes()) {
+			t.Errorf("%s: HTTP %d or different gzip", suffix, w.Code)
+		}
+	}
+	decode[apiError](t, f.request(path+"%3Btag=1;v", nil), 404)
+	for _, id := range []string{"1", "999"} {
+		w := f.request("logs/"+id+"/files/;v=%2F", nil)
+		if w.Code != 404 || w.Body.Len() != 0 {
+			t.Errorf("missing filename: HTTP %d, %q", w.Code, w.Body.String())
+		}
+	}
+	decode[apiError](t, f.request("logs/1/files/..;v", nil), 400)
+}
+
 func TestTaskLogsByAttemptAndRestart(t *testing.T) {
 	t.Parallel()
 	settings := directorySettings(t)
@@ -84,6 +110,17 @@ func TestTaskLogsByAttemptAndRestart(t *testing.T) {
 			}
 			if tc.id == "1" {
 				original = files[0]
+			}
+		}
+		checkLogFileBinding(t, f, original)
+		files := f.logs(t, "01;v", "+job+a")
+		if len(files) < 2 || files[0].FileName != original.FileName || f.logText(t, "01;v", files[1], false) != "old" {
+			t.Fatalf("wrong original logs for parameterized ID: %+v", files)
+		}
+		for _, task := range []string{"%2Bjob%2Ba;v", "%2Bjob%2Ba%3Bv"} {
+			got := decode[logList](t, f.request("logs/1/files?task="+task, nil), 200)
+			if len(got.Files) != 0 {
+				t.Errorf("task filter %s returned unrelated files: %+v", task, got.Files)
 			}
 		}
 		decode[apiError](t, f.request("logs/2/files/"+url.PathEscape(original.FileName), nil), 404)

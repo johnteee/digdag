@@ -112,6 +112,9 @@ func (c client) showVersion() error {
 			text = fmt.Sprint(value)
 		}
 	}
+	if c.sensitive() && !versionPattern.MatchString(text) {
+		return errors.New("invalid server version response")
+	}
 	fmt.Println("Server version:", text)
 	return nil
 }
@@ -127,7 +130,8 @@ func (c client) checkVersion(mode string) error {
 	if err := c.get("version/check?client="+url.QueryEscape(config.Version), &check); err != nil {
 		return err
 	}
-	if check.ServerVersion == nil || check.UpgradeRecommended == nil || check.APICompatible == nil {
+	if check.ServerVersion == nil || check.UpgradeRecommended == nil || check.APICompatible == nil ||
+		c.sensitive() && !versionPattern.MatchString(*check.ServerVersion) {
 		return errors.New("invalid server version check response")
 	}
 	if !*check.APICompatible {

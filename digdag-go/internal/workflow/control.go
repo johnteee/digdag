@@ -28,6 +28,10 @@ func Conditional(params *config.Object) (*config.Object, error) {
 	if n, ok := condition.(int64); ok {
 		condition = n != 0
 	}
+	// A missing ${...} becomes an empty string. Java reads that as false.
+	if condition == nil || condition == "" {
+		condition = false
+	}
 	choose, err := boolean(condition)
 	if err != nil {
 		return nil, fmt.Errorf("if>: %w", err)
@@ -56,7 +60,7 @@ func newIterations(op string, params *config.Object) (iterations, error) {
 	if err != nil || body == nil {
 		return iterations{}, fmt.Errorf("%s> requires a _do mapping", op)
 	}
-	base, err := body.Nested("_export")
+	base, err := taskExport(body)
 	if err != nil {
 		return iterations{}, err
 	}
@@ -194,6 +198,12 @@ func ForEach(params *config.Object, limit int) (*config.Object, error) {
 	var axes []axis
 	count := 0
 	for i, field := range variables.Fields {
+		// Axis values can come from data, not just a workflow definition.
+		// Never promote one into a hook or retry policy via the loop export.
+		switch field.Key {
+		case "_check", "_error", "_retry":
+			return nil, fmt.Errorf("unsupported execution parameter %q", field.Key)
+		}
 		v, err := decoded(field.Value)
 		items, ok := v.([]any)
 		if err != nil || !ok {

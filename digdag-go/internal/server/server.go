@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/treasure-data/digdag/digdag-go/internal/config"
+	"github.com/treasure-data/digdag/digdag-go/internal/run"
 	"github.com/treasure-data/digdag/digdag-go/internal/workflow"
 )
 
@@ -40,7 +41,22 @@ type server struct {
 	mu            sync.Mutex
 	journal       journal
 	logRoot       *os.Root
+	accessRoot    *os.Root
+	accessLog     *os.File
+	accessDir     string
+	accessDay     string
+	accessReady   bool
+	archiveStore  objectStore
+	archiveKind   string
+	logStore      objectStore
+	logExpiration time.Duration
+	logOrigin     string
+	logBucket     string
+	logDirect     bool
+	archivePath   string
+	logPath       string
 	workers       sync.WaitGroup
+	auth          *config.BasicAuth
 	settings      config.Settings
 	params        *paramServer
 	pg            pgService
@@ -77,33 +93,40 @@ func loopback(host string) bool {
 	return err == nil && ip.IsLoopback() && ip.Zone() == ""
 }
 
-// Never inherit a proxy, follow a redirect or use a DNS resolution to
-// determine whether a CLI request or a metadata read stays on this host.
-func endpoint(raw string) (string, error) {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" || u.User != nil || !loopback(u.Hostname()) ||
-		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-		return "", errors.New("expected an HTTP endpoint with a numeric loopback address")
-	}
-	return "http://" + u.Host, nil
-}
-
 var localHTTP = &http.Client{
 	Transport:     &http.Transport{IdleConnTimeout: 30 * time.Second},
 	Timeout:       30 * time.Second,
 	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 }
 
-func newServer(settings config.Settings) (*server, error) {
+func newServer(ctx context.Context, settings config.Settings) (*server, error) {
 	if err := workflow.ValidateParams(settings.Params); err != nil {
 		return nil, err
 	}
-	var flows []workflow.Workflow
+	var flows, storedFlows []workflow.Workflow
+	var liveErr error
 	if settings.Scheduler != nil {
-		var err error
-		flows, err = prepareScheduler(&settings)
-		if err != nil {
+		if err := prepareScheduler(&settings); err != nil {
 			return nil, err
+		}
+		flows, liveErr = workflow.LoadProject(settings.Scheduler.Dir)
+		if liveErr != nil {
+			// A later binary may reject a timezone the stored revision
+			// already ran with. Any other live-file error still stops
+			// startup, even when history exists. Reject those files
+			// before opening a store.
+			var err error
+			storedFlows, err = workflow.LoadStoredProject(settings.Scheduler.Dir)
+			if err != nil {
+				return nil, liveErr
+			}
+			if dir := settings.DatabaseDir; dir != "" {
+				if !directoryHasHistory(dir) {
+					return nil, liveErr
+				}
+			} else if settings.Database["type"] != "postgresql" {
+				return nil, liveErr
+			}
 		}
 	}
 	key, err := secretCipher(settings.EncryptionKey)
@@ -116,13 +139,20 @@ func newServer(settings config.Settings) (*server, error) {
 		return nil, errors.New("param_server.database must be separate from the history database")
 	}
 	settings.DatabaseDir, settings.Database = "", nil
-	policy, err := parseTimeouts(settings.Timeouts, settings.ExtendedSyntax)
+	policy, err := parseTimeouts(settings.Timeouts, settings.ExtendedSyntax, settings.Services.Notification)
 	if err != nil {
 		return nil, err
 	}
 	settings.Timeouts = nil
+	auth := settings.Auth
+	settings.Auth, settings.PrivateFiles = nil, nil
 	s, err := newSite(settings)
 	if err != nil {
+		return nil, err
+	}
+	s.ctx, s.auth = ctx, auth
+	if err := s.openAccessLog(dir); err != nil {
+		s.closeServices()
 		return nil, err
 	}
 	s.secrets, s.timeouts = key, policy
@@ -135,12 +165,32 @@ func newServer(settings config.Settings) (*server, error) {
 			return nil, err
 		}
 	}
-	if err := s.openStore(dir, db, settings.ParamServer); err != nil {
+	if err := s.openObjectStores(settings); err != nil {
 		s.closeServices()
 		return nil, err
 	}
+	// A live-file timezone fallback may open an existing PostgreSQL
+	// schema only. Keep the caller's migrate value so validation still
+	// rejects anything other than true or false.
+	existingOnly := liveErr != nil && db["type"] == "postgresql"
+	if err := s.openStore(dir, db, settings.ParamServer, existingOnly); err != nil {
+		s.closeServices()
+		if liveErr != nil && errors.Is(err, errPostgresUninitialized) {
+			return nil, liveErr
+		}
+		return nil, err
+	}
 	if settings.Scheduler != nil {
-		if err := s.publishLocal(flows); err != nil {
+		if liveErr != nil {
+			if !s.keepStoredLocal(storedFlows) {
+				if s.journal.store != nil {
+					s.journal.store.Close()
+				}
+				s.closeServices()
+				return nil, liveErr
+			}
+			fmt.Fprintln(os.Stderr, "Failed to reload; keeping previous revision:", liveErr)
+		} else if err := s.publishLocal(flows); err != nil {
 			if s.journal.store != nil {
 				s.journal.store.Close()
 			}
@@ -154,14 +204,14 @@ func newServer(settings config.Settings) (*server, error) {
 func newSite(settings config.Settings) (*server, error) {
 	mail := mailService{system: settings.Mail}
 	if _, ok := mail.system["host"]; ok {
-		transport, err := parseSMTP(mail.system)
+		transport, err := parseSMTP(mail.system, settings.Services.Mail)
 		if err != nil {
 			return nil, fmt.Errorf("config.mail: %w", err)
 		}
 		mail.transport = transport
 	}
 	settings.Mail = nil
-	params, err := newParamServer(settings.ParamServer)
+	params, err := newParamServer(settings.ParamServer, settings.Services)
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +239,12 @@ func (s *server) closeServices() {
 	if s.logRoot != nil {
 		s.logRoot.Close()
 	}
+	if s.accessLog != nil {
+		s.accessLog.Close()
+	}
+	if s.accessRoot != nil {
+		s.accessRoot.Close()
+	}
 	if s.params != nil && s.params.db != nil {
 		s.params.db.Close()
 	}
@@ -208,8 +264,14 @@ func Serve(settings config.Settings) error {
 	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
 		return errors.New("invalid server port")
 	}
-	s, err := newServer(settings)
+	// A standby can spend its entire lifetime waiting, without a listener.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	s, err := newServer(ctx, settings)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return err
 	}
 	defer s.closeServices()
@@ -221,6 +283,18 @@ func Serve(settings config.Settings) error {
 			mode = "PostgreSQL"
 		}
 	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	pg, _ := s.journal.store.(*postgres)
+	if pg != nil {
+		// Replay can include slow archive downloads. Recheck the pinned
+		// session before advertising this process or restarting workers.
+		s.journal.checkOwner(pg)
+		if s.journal.broken() {
+			return errWrite
+		}
+	}
 	// The server is a dedicated process. Its source properties can contain
 	// database credentials and must not be inherited by task subprocesses.
 	if err := os.Unsetenv("DIGDAG_CONFIG"); err != nil {
@@ -230,22 +304,32 @@ func Serve(settings config.Settings) error {
 	if err != nil {
 		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	s.ctx = ctx
-	defer stop()
-	h := &http.Server{Handler: s.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second}
+	if settings.RuntimeInfoSet {
+		path, err := runtimeInfoTarget(settings.RuntimeInfo, settings)
+		if err == nil {
+			err = writeRuntimeInfo(path, listener.Addr())
+		}
+		if err != nil {
+			// Java warns and keeps serving when this file cannot be written.
+			fmt.Fprintf(os.Stderr, "Failed to write server runtime info: %v\n", err)
+		}
+	}
+	h := newHTTPServer(s.handler(), settings.HTTPWorkers)
 	s.restart()
 	if s.settings.Scheduler != nil {
 		s.workers.Add(1)
 		go s.watchProject()
 	}
-	fmt.Fprintf(os.Stderr, "Digdag Go %s listening on http://%s (trusted local users only; no authentication)\n", mode, listener.Addr())
+	access := "no authentication"
+	if s.auth != nil {
+		access = "Basic authentication"
+	}
+	run.Logf(run.LogInfo, "Digdag Go %s listening on http://%s (trusted local users only; %s)", mode, listener.Addr(), access)
 	done := make(chan error, 1)
-	go func() { done <- h.Serve(listener) }()
+	go func() { done <- h.Serve(timeoutListener{listener, settings.ListenerTimeouts}) }()
 	reaper := time.NewTicker(s.timeouts.interval)
 	defer reaper.Stop()
 	var ticks <-chan time.Time
-	pg, _ := s.journal.store.(*postgres)
 	if !settings.DisableScheduler || pg != nil {
 		timer := time.NewTicker(time.Second)
 		defer timer.Stop()
@@ -285,6 +369,13 @@ type apiError struct {
 	Message string `json:"message"`
 }
 
+func (e apiError) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Message string `json:"message"`
+		Status  int    `json:"status"`
+	}{e.Message, e.Status})
+}
+
 func (e *apiError) Error() string { return e.Message }
 func missing(kind string) error   { return &apiError{404, "Resource does not exist: " + kind} }
 
@@ -294,9 +385,9 @@ type handler func(*http.Request) (any, error)
 // a potentially much broader list. Parse the query once and reject errors.
 func withQuery(fn func(string, url.Values) (any, error)) handler {
 	return func(r *http.Request) (any, error) {
-		q, err := url.ParseQuery(r.URL.RawQuery)
+		q, err := lookupQuery(r)
 		if err != nil {
-			return nil, errors.New("invalid query")
+			return nil, err
 		}
 		return fn(r.PathValue("id"), q)
 	}
@@ -310,7 +401,7 @@ func queryNumber(q url.Values, key string, bits int, fallback int64) (int64, err
 	}
 	n, err := strconv.ParseInt(q.Get(key), 10, bits)
 	if err != nil {
-		return 0, &apiError{404, "invalid " + key}
+		return 0, &apiError{Status: 404}
 	}
 	return n, nil
 }
@@ -347,13 +438,49 @@ func pageOffset(q url.Values, n, bits int, descending bool) (int, error) {
 	return int(min(int64(n), max(0, last))), nil
 }
 
+// Bind the numeric ID before looking up a resource. A literal ';' starts a
+// matrix parameter, but an escaped %3B is part of the ID and fails binding.
+// Keep project deletion and secret writes restricted to plain numeric IDs.
+func bindPathID(r *http.Request, bits int) bool {
+	key := r.PathValue("id")
+	if key == "" {
+		return true
+	}
+	if strings.Contains(key, ";") && r.Method != http.MethodPut && r.Method != http.MethodDelete {
+		key = pathSegment(strings.SplitN(r.URL.EscapedPath(), "/", 5)[3])
+	}
+	n, err := strconv.ParseInt(key, 10, bits)
+	if err != nil {
+		return false
+	}
+	r.SetPathValue("id", strconv.FormatInt(n, 10))
+	return true
+}
+
 func (s *server) handler() http.Handler {
 	mux := http.NewServeMux()
-	register := func(pattern string, fn handler) {
+	registerRoute := func(pattern string, fn handler, discardBody bool) {
+		// JAX-RS binds projects and schedules as int, other IDs as long.
+		bits := 64
+		if strings.Contains(pattern, "/projects/{id}") || strings.Contains(pattern, "/schedules/{id}") {
+			bits = 32
+		}
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
-			r.Body = http.MaxBytesReader(w, r.Body, archiveLimit)
+			limit := int64(archiveLimit)
+			if r.Method == http.MethodPut && strings.TrimSuffix(r.URL.Path, "/") == "/api/projects" {
+				limit = s.archiveLimit()
+			}
+			if err := decodeRequest(w, r, limit, discardBody); err != nil {
+				writeResponse(w, nil, err)
+				return
+			}
+			defer r.Body.Close()
 			var result any
 			var err error
+			if !bindPathID(r, bits) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			if s.journal.broken() {
 				err = errWrite
 			} else if r.Method == http.MethodGet || r.Method == http.MethodHead {
@@ -369,6 +496,8 @@ func (s *server) handler() http.Handler {
 			writeResponse(w, result, err)
 		})
 	}
+	register := func(pattern string, fn handler) { registerRoute(pattern, fn, false) }
+	action := func(pattern string, fn handler) { registerRoute(pattern, fn, true) }
 	// JAX-RS accepts a trailing slash, not an extra path segment. Test the
 	// remainder explicitly: ServeMux also matches a literal %2F against {$}.
 	catalog := func(pattern string, fn handler) {
@@ -389,7 +518,7 @@ func (s *server) handler() http.Handler {
 	catalog("GET /api/project", s.namedProject)
 	register("GET /api/projects", withQuery(s.listProjects))
 	register("GET /api/projects/{id}", s.projectInfo)
-	register("DELETE /api/projects/{id}", s.deleteProject)
+	action("DELETE /api/projects/{id}", s.deleteProject)
 	register("GET /api/projects/{id}/revisions", withQuery(s.revisions))
 	register("GET /api/projects/{id}/archive", withQuery(s.archive))
 	catalog("GET /api/projects/{id}/workflow", s.namedWorkflow)
@@ -405,13 +534,13 @@ func (s *server) handler() http.Handler {
 	register("GET /api/projects/{id}/schedules", s.listSchedules)
 	register("GET /api/schedules", s.listSchedules)
 	register("GET /api/schedules/{id}", s.getSchedule)
-	register("POST /api/schedules/{id}/disable", s.disable)
+	action("POST /api/schedules/{id}/disable", s.disable)
 	register("POST /api/schedules/{id}/enable", s.enable)
 	register("POST /api/schedules/{id}/skip", s.skip)
 	register("POST /api/schedules/{id}/backfill", s.backfill)
 	register("GET /api/projects/{id}/secrets", s.listSecrets)
 	register("PUT /api/projects/{id}/secrets/{key}", s.setSecret)
-	register("DELETE /api/projects/{id}/secrets/{key}", s.deleteSecret)
+	action("DELETE /api/projects/{id}/secrets/{key}", s.deleteSecret)
 	catalog("GET /api/workflow", s.namedWorkflow)
 	register("GET /api/workflows", withQuery(s.listWorkflows))
 	register("GET /api/workflows/{id}", s.definition)
@@ -420,7 +549,7 @@ func (s *server) handler() http.Handler {
 	register("POST /api/"+retryPreviewPath, s.submit)
 	register("GET /api/attempts", withQuery(s.history))
 	register("GET /api/attempts/{id}", s.attemptInfo)
-	register("POST /api/attempts/{id}/kill", s.kill)
+	action("POST /api/attempts/{id}/kill", s.kill)
 	register("GET /api/attempts/{id}/tasks", s.tasks)
 	register("GET /api/attempts/{id}/retries", s.retries)
 	// Log reads take their own snapshot; never hold the admission lock
@@ -430,7 +559,7 @@ func (s *server) handler() http.Handler {
 	register("GET /api/sessions", withQuery(s.listSessions))
 	register("GET /api/sessions/{id}", s.sessionInfo)
 	register("GET /api/sessions/{id}/attempts", withQuery(s.history))
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, err := net.SplitHostPort(r.Host)
 		if err != nil {
 			host = strings.Trim(r.Host, "[]")
@@ -439,15 +568,120 @@ func (s *server) handler() http.Handler {
 			http.Error(w, "loopback clients only", http.StatusForbidden)
 			return
 		}
+		// Undertow rejects bad escapes even on actions with no query
+		// parameters. Do not dispatch a mutation or silently lose a filter.
+		if workflow.MalformedEscape(r.URL.RawQuery) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
 		for key, value := range s.settings.Headers {
 			w.Header().Set(key, value)
+		}
+		// Gate the original request, before path normalization, matching,
+		// log downloads or reading any application body. OPTIONS only
+		// enumerates methods. TRACE must never reflect credentials.
+		if s.auth != nil && r.Method != http.MethodOptions {
+			path := r.URL.EscapedPath()
+			if path != "/api/version" && path != "/" {
+				values := r.Header.Values("Authorization")
+				if !s.auth.Accept(values) {
+					message := "unauthorized"
+					if len(values) == 0 {
+						message = "Missing Authorization header"
+					}
+					writeResponse(w, nil, &apiError{http.StatusUnauthorized, message})
+					return
+				}
+			}
+		}
+		encoding, allowed := responseEncoding(r.Header.Values("Accept-Encoding"))
+		if !allowed {
+			w.WriteHeader(http.StatusNotAcceptable)
+			return
+		}
+		if encoding != "" && w.Header().Get("Content-Encoding") == "" {
+			encoded := &encodedResponse{ResponseWriter: w, encoding: encoding, head: r.Method == http.MethodHead}
+			defer encoded.finish()
+			w = encoded
 		}
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && !prepareLookupPath(r.URL) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		mux.ServeHTTP(w, r)
+		// JAX-RS accepts one trailing slash. Keep // as a missing route.
+		// Use the escaped path so a workflow named with %2F is not treated
+		// as a trailing slash.
+		path, raw := r.URL.Path, r.URL.RawPath
+		escaped := r.URL.EscapedPath()
+		if strings.Contains(escaped, "//") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if escaped != "/" && strings.HasSuffix(escaped, "/") {
+			escaped = strings.TrimSuffix(escaped, "/")
+			unescaped, err := url.PathUnescape(escaped)
+			if err != nil {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			r.URL.Path, r.URL.RawPath = unescaped, escaped
+		}
+		if r.Method == http.MethodOptions {
+			allow := apiAllow(mux, r)
+			if allow == "" && !apiNamespace(r.URL.EscapedPath()) {
+				// This JAR has no UI assets, but UiResource still maps
+				// every non-API path, so OPTIONS advertises GET.
+				allow = uiAllow
+			}
+			if allow == "" {
+				w.WriteHeader(http.StatusNotFound)
+			} else {
+				w.Header().Set("Allow", allow)
+				w.Header().Set("Content-Type", "text/plain;charset=UTF-8")
+				io.WriteString(w, allow)
+			}
+			r.URL.Path, r.URL.RawPath = path, raw
+			return
+		}
+		_, pattern := mux.Handler(r)
+		if pattern != "" {
+			mux.ServeHTTP(w, r)
+		} else if !apiNamespace(r.URL.EscapedPath()) && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", uiAllow)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		} else {
+			// Unmatched paths are empty 404. A method mismatch stays 405,
+			// but the body is empty like this Java JAR.
+			rec := &bufferedResponse{header: make(http.Header)}
+			mux.ServeHTTP(rec, r)
+			if rec.code == 0 {
+				rec.code = http.StatusOK
+			}
+			if rec.code == http.StatusMethodNotAllowed {
+				if allow := apiAllow(mux, r); allow != "" {
+					w.Header().Set("Allow", allow)
+				} else if allow := rec.header.Get("Allow"); allow != "" {
+					w.Header().Set("Allow", allow)
+				}
+			} else if allow := rec.header.Get("Allow"); allow != "" {
+				w.Header().Set("Allow", allow)
+			}
+			if rec.code == http.StatusNotFound || rec.code == http.StatusMethodNotAllowed {
+				w.WriteHeader(rec.code)
+			} else {
+				for key, values := range rec.header {
+					w.Header()[key] = values
+				}
+				w.WriteHeader(rec.code)
+				w.Write(rec.body)
+			}
+		}
+		r.URL.Path, r.URL.RawPath = path, raw
 	})
+	if s.accessDir == "" {
+		return h
+	}
+	return s.withAccessLog(h)
 }
 
 func writeResponse(w http.ResponseWriter, result any, err error) {
@@ -474,7 +708,11 @@ func writeResponse(w http.ResponseWriter, result any, err error) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	json.NewEncoder(w).Encode(result)
+	data, err := json.Marshal(result)
+	if err != nil {
+		return
+	}
+	w.Write(data)
 }
 
 func readJSON(r *http.Request, dst any) error {
@@ -512,3 +750,63 @@ func get[T any](rows []*T, key string) *T {
 	return rows[n-1]
 }
 func now() time.Time { return time.Now().UTC().Truncate(time.Second) }
+
+const uiAllow = "HEAD, GET, OPTIONS"
+
+func apiNamespace(path string) bool {
+	return path == "/api" || strings.HasPrefix(path, "/api/")
+}
+
+func apiAllow(mux *http.ServeMux, r *http.Request) string {
+	has := map[string]bool{}
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodPost, http.MethodDelete} {
+		probe := r.Clone(r.Context())
+		probe.Method = method
+		if _, pattern := mux.Handler(probe); pattern != "" {
+			has[method] = true
+		}
+	}
+	if len(has) == 0 {
+		return ""
+	}
+	var parts []string
+	if has[http.MethodGet] {
+		parts = append(parts, http.MethodHead)
+	}
+	if has[http.MethodDelete] {
+		parts = append(parts, http.MethodDelete)
+	}
+	if has[http.MethodGet] {
+		parts = append(parts, http.MethodGet)
+	}
+	if has[http.MethodPost] {
+		parts = append(parts, http.MethodPost)
+	}
+	parts = append(parts, http.MethodOptions)
+	if has[http.MethodPut] {
+		parts = append(parts, http.MethodPut)
+	}
+	return strings.Join(parts, ", ")
+}
+
+type bufferedResponse struct {
+	header http.Header
+	code   int
+	body   []byte
+}
+
+func (b *bufferedResponse) Header() http.Header { return b.header }
+
+func (b *bufferedResponse) WriteHeader(code int) {
+	if b.code == 0 {
+		b.code = code
+	}
+}
+
+func (b *bufferedResponse) Write(p []byte) (int, error) {
+	if b.code == 0 {
+		b.code = http.StatusOK
+	}
+	b.body = append(b.body, p...)
+	return len(p), nil
+}

@@ -134,6 +134,61 @@ func TestTaskKeyBoundaries(t *testing.T) {
 	expectFile(t, "trace", "+job++\n+job+"+key+"\n")
 }
 
+func TestArchiveCopyOutgoingSymlinks(t *testing.T) {
+	root := project(t)
+	src := filepath.Join(root, "proj")
+	if err := os.Mkdir(src, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(src)
+	write(t, "job.dig", "+t: {echo>: hi}\n")
+	write(t, filepath.Join(root, "data.txt"), "secret\n")
+	if err := os.Symlink("../data.txt", "outlink"); err != nil {
+		t.Fatal(err)
+	}
+	if err := execute([]string{"archive", "-o", filepath.Join(root, "no.tgz")}); err == nil || !strings.Contains(err.Error(), "outside of project directory") {
+		t.Fatalf("archived an outgoing symlink: %v", err)
+	}
+	out := filepath.Join(root, "copy.tgz")
+	if err := execute([]string{"archive", "-o", out, "--copy-outgoing-symlinks"}); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	gz, err := gzip.NewReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	found := false
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Name == "outlink" {
+			found = true
+			if h.Typeflag == tar.TypeSymlink {
+				t.Fatal("copied outgoing link stayed a symlink")
+			}
+			body, err := io.ReadAll(tr)
+			if err != nil || string(body) != "secret\n" {
+				t.Fatalf("copied contents %q (%v)", body, err)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("copied archive omitted outlink")
+	}
+}
+
 func TestArchiveRefusesUnsafeInputs(t *testing.T) {
 	t.Chdir(project(t))
 	write(t, "job.dig", "+x: {sh>: 'touch unexpected'}\n")

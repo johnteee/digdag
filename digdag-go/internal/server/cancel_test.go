@@ -46,6 +46,28 @@ func (f fixture) kill(t *testing.T, a id) {
 	}
 }
 
+func TestKillAttemptPathBinding(t *testing.T) {
+	settings := directorySettings(t)
+	settings.DisableExecutor = true
+	withStore(t, settings, func(f fixture) {
+		f.push(t, "demo", "v1", "+task: {echo>: test}\n")
+		for day := 1; day <= 2; day++ {
+			body := fmt.Sprintf(`{"workflowId":"1","sessionTime":"2016-01-%02dT00:00:00Z","params":{}}`, day)
+			decode[attemptInfo](t, f.request("attempts", []byte(body)), 200)
+		}
+		for _, key := range []string{"1%3Btag=2", "9223372036854775808"} {
+			if w := f.sendPost("attempts/"+key+"/kill", "{}"); w.Code != 404 || w.Body.Len() != 0 {
+				t.Fatalf("%s: want empty 404, got %d %s", key, w.Code, w.Body)
+			}
+		}
+		before := decode[attemptInfo](t, f.sendPost("attempts/01;tag=2/kill", "{}"), 200)
+		rows := f.attempts(t)
+		if before.ID != "1" || before.CancelRequested || len(rows) != 2 || rows[0].CancelRequested || !rows[1].CancelRequested {
+			t.Fatalf("wrong cancellation: before=%+v after=%+v", before, rows)
+		}
+	})
+}
+
 func TestKillCommandRecovery(t *testing.T) {
 	t.Parallel()
 	settings := directorySettings(t)

@@ -52,6 +52,135 @@ func temporaryPostgres(t *testing.T) config.Settings {
 	}}
 }
 
+func TestPostgresStandbyHandover(t *testing.T) {
+	settings := temporaryPostgres(t)
+	settings.Standby = true
+	refuseStore(t, settings, "initialized Go PostgreSQL")
+	if goSchemaExists(t, settings.Database) {
+		t.Fatal("standby initialized an empty store")
+	}
+	primary := settings
+	primary.Standby, primary.DisableExecutor = false, true
+	out := filepath.Join(t.TempDir(), "effects")
+	body := []byte(`{"workflowId":"1","sessionTime":"2016-01-01T00:00:00Z","params":{}}`)
+	var pending attemptInfo
+	withStore(t, primary, func(old fixture) {
+		refuseStore(t, primary, "cannot lock")
+		conn := old.s.journal.store.(*postgres).conn
+		// This cluster is private. Observe a second, idle backend after
+		// its first probe instead of assuming a startup delay.
+		waiter := func(ctx context.Context) (<-chan *server, <-chan error) {
+			t.Helper()
+			joined, failed := make(chan *server, 1), make(chan error, 1)
+			go func() {
+				s, err := newServer(ctx, settings)
+				if err != nil {
+					failed <- err
+					return
+				}
+				joined <- s
+			}()
+			awaitState(t, func() bool {
+				select {
+				case <-joined:
+					t.Fatal("standby started while primary still owned the store")
+				case err := <-failed:
+					t.Fatal(err)
+				default:
+				}
+				var idle bool
+				err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM pg_stat_activity
+					WHERE pid<>pg_backend_pid() AND application_name='digdag-go'
+					AND state='idle' AND query LIKE '%pg_try_advisory_lock%')`).Scan(&idle)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return idle
+			})
+			return joined, failed
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		_, failed := waiter(ctx)
+		cancel()
+		select {
+		case err := <-failed:
+			if err != context.Canceled {
+				t.Fatalf("standby cancellation: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("standby ignored cancellation")
+		}
+
+		// A failed probe is not a busy lock. Never reconnect and promote
+		// through a new session after losing contact with the database.
+		_, failed = waiter(t.Context())
+		var disconnected bool
+		if err := conn.QueryRowContext(t.Context(), `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+			WHERE pid<>pg_backend_pid() AND application_name='digdag-go'`).Scan(&disconnected); err != nil || !disconnected {
+			t.Fatalf("failed to disconnect waiting backend: %v", err)
+		}
+		select {
+		case err := <-failed:
+			if err.Error() != "cannot check PostgreSQL writer lock" {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("standby kept waiting after losing the session")
+		}
+
+		joined, failed := waiter(t.Context())
+		// The revision and reservation only exist AFTER the standby starts.
+		old.push(t, "demo", "v1", fmt.Sprintf("+write: {sh>: 'echo once >> %s'}\n", out))
+		pending = decode[attemptInfo](t, old.request("attempts", body), 200)
+		if _, err := conn.ExecContext(t.Context(), "SELECT pg_advisory_unlock_all()"); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case err := <-failed:
+			t.Fatal(err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("standby did not acquire the released lock")
+		case s := <-joined:
+			defer s.journal.store.Close()
+			defer s.closeServices()
+			defer s.workers.Wait()
+			current := fixture{s, s.handler()}
+			decode[apiError](t, old.request("attempts", []byte(`{"workflowId":"1","sessionTime":"2016-01-02T00:00:00Z","params":{}}`)), 503)
+			s.restart()
+			current.finished(t, pending, true)
+			refuseStore(t, primary, "cannot lock")
+		}
+	})
+	withStore(t, settings, func(f fixture) {
+		conflict := decode[attemptInfo](t, f.request("attempts", body), 409)
+		if !conflict.Success || conflict.ID != pending.ID || conflict.SessionUUID != pending.SessionUUID || len(f.attempts(t)) != 1 {
+			t.Fatal(conflict)
+		}
+		checkEffects(t, out, "once\n")
+	})
+}
+
+func TestPostgresStandbyRefusesChangedSettings(t *testing.T) {
+	settings := temporaryPostgres(t)
+	settings.DisableExecutor = true
+	withStore(t, settings, func(f fixture) {
+		f.push(t, "demo", "v1", "+held: {echo>: value}\n")
+		decode[attemptInfo](t, f.request("attempts", []byte(`{"workflowId":"1","sessionTime":"2016-01-01T00:00:00Z","params":{}}`)), 200)
+	})
+	settings.Standby = true
+	settings.MaxWorkflowTasks++
+	refuseStore(t, settings, "unfinished attempts require")
+	settings.MaxWorkflowTasks--
+	settings.DisableExecutor = false
+	withStore(t, settings, func(f fixture) {
+		f.s.workers.Wait()
+		if rows := f.attempts(t); len(rows) != 1 || !rows[0].Success {
+			t.Fatalf("failed promotion lost work: %+v", rows)
+		}
+	})
+}
+
 func TestPostgresWriterFencingAndReplay(t *testing.T) {
 	settings := temporaryPostgres(t)
 	settings.Database["migrate"] = "false"

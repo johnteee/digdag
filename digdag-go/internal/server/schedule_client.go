@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -15,8 +16,13 @@ func parseInstant(text, option string) (time.Time, error) {
 	if n, err := strconv.ParseInt(text, 10, 64); err == nil && n >= -62135596800 && n <= 253402300799 {
 		return time.Unix(n, 0).UTC(), nil
 	}
+	// Validate the original offset before UTC conversion loses it.
+	if prefix, ok := strings.CutSuffix(text, " -0000"); ok {
+		text = prefix + " +0000"
+	}
 	t, err := time.Parse(instantFormat, text)
-	if err != nil || t.Format(instantFormat) != text {
+	_, offset := t.Zone()
+	if err != nil || offset < -18*3600 || offset > 18*3600 || t.Format(instantFormat) != text {
 		return time.Time{}, fmt.Errorf(`%s expects "yyyy-MM-dd HH:mm:ss Z" or a Unix timestamp`, option)
 	}
 	return t.UTC(), nil
@@ -145,7 +151,7 @@ func (o Command) changeSchedule(c client, action string, row scheduleInfo) error
 			o.Name = uuid()
 		}
 		var result backfillResult
-		if err := c.post(path+"backfill", backfillRequest{at, o.Name, count, &o.DryRun}, &result); err != nil {
+		if err := c.post(path+"backfill", backfillRequest{apiInstant{&at}, &o.Name, count, &o.DryRun}, &result); err != nil {
 			return err
 		}
 		if result.ID != row.ID || result.Attempts == nil {
@@ -173,7 +179,7 @@ func (o Command) changeSchedule(c client, action string, row scheduleInfo) error
 	req := skipRequest{Count: count, DryRun: &o.DryRun}
 	at := time.Now().UTC()
 	if o.SkipTo == "" {
-		req.FromTime = &at
+		req.FromTime = apiInstant{&at}
 	} else {
 		if o.SkipTo != "now" {
 			var err error
@@ -190,7 +196,10 @@ func (o Command) changeSchedule(c client, action string, row scheduleInfo) error
 		if err != nil {
 			return err
 		}
-		req.NextRunTime = &runAt
+		if runAt.IsZero() {
+			return errors.New("--run-at cannot be the zero time")
+		}
+		req.NextRunTime = apiInstant{&runAt}
 	}
 	if err := c.post(path+"skip", req, &updated); err != nil {
 		return err

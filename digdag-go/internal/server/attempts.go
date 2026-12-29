@@ -67,7 +67,7 @@ type resume struct {
 
 type request struct {
 	WorkflowID  id             `json:"workflowId"`
-	SessionTime time.Time      `json:"sessionTime"`
+	SessionTime apiInstant     `json:"sessionTime"`
 	RetryName   *string        `json:"retryAttemptName,omitempty"`
 	Params      *config.Object `json:"params"`
 	Resume      *resume        `json:"resume,omitempty"`
@@ -125,7 +125,7 @@ func (s *server) submit(r *http.Request) (any, error) {
 	if err := readJSON(r, &req); err != nil {
 		return nil, err
 	}
-	if req.Params == nil || req.SessionTime.IsZero() || req.WorkflowID == "" {
+	if req.Params == nil || req.SessionTime.Time == nil || req.SessionTime.Time.IsZero() || req.WorkflowID == "" {
 		return nil, errors.New("workflowId, sessionTime and params are required")
 	}
 	if err := workflow.ValidateAttemptParams(req.Params); err != nil {
@@ -145,7 +145,7 @@ func (s *server) submit(r *http.Request) (any, error) {
 	defer s.mu.Unlock()
 	d := get(s.definitions, string(req.WorkflowID))
 	if d == nil {
-		return nil, missing("workflow")
+		return nil, missing("workflow id=" + string(req.WorkflowID))
 	}
 	// Like WorkflowExecutor, the definition stays readable but cannot start.
 	if p := get(s.projects, string(d.Project.ID)); p != nil && p.deletedAt != nil {
@@ -282,6 +282,7 @@ func (s *server) executionSettings(info attemptInfo, d *definition) config.Setti
 	settings.Params.Set("session_id", info.SessionID.number())
 	settings.Params.Set("attempt_id", info.ID.number())
 	settings.Params.Set("session_uuid", info.SessionUUID)
+	settings.Revision = d.Revision
 	if info.RetryName != nil {
 		settings.Params.Set("retry_attempt_name", *info.RetryName)
 	} else {
@@ -302,9 +303,14 @@ func (s *server) launch(a *attempt, checkDeadline bool) {
 			return
 		}
 	}
+	if s.settings.DisableExecutor {
+		// Java still records the attempt and its initial tasks, but the
+		// workflow executor loop never queues or finishes that work.
+		return
+	}
 	ctx, stop := context.WithCancel(s.ctx)
 	s.executing[a] = stop
-	if info.CancelRequested {
+	if info.CancelRequested && !s.settings.DisableLocalAgent {
 		stop() // crash after the cancel record, before Finish
 	} else if checkDeadline {
 		// Only delayed dispatches and restarts may already be overdue.
@@ -322,6 +328,11 @@ func (s *server) launch(a *attempt, checkDeadline bool) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		delete(s.executing, a)
+		if s.settings.DisableLocalAgent {
+			// Java leaves the attempt running: the agent never reports a
+			// result, even after a kill or timeout request.
+			return
+		}
 		if err == context.Canceled && !a.info.CancelRequested {
 			return // server shutdown, not a durable user cancellation
 		}
@@ -363,14 +374,14 @@ func (s *server) complete(a *attempt, end completion) {
 func (s *server) attemptInfo(r *http.Request) (any, error) {
 	a := get(s.attempts, r.PathValue("id"))
 	if a == nil {
-		return nil, missing("session attempt")
+		return nil, missing("session attempt id=" + r.PathValue("id"))
 	}
 	return a.info, nil
 }
 func (s *server) tasks(r *http.Request) (any, error) {
 	a := get(s.attempts, r.PathValue("id"))
 	if a == nil {
-		return nil, missing("session attempt")
+		return nil, missing("session attempt id=" + r.PathValue("id"))
 	}
 	if a.tasks == nil {
 		return map[string]any{"tasks": []run.TaskState{}}, nil
@@ -380,7 +391,7 @@ func (s *server) tasks(r *http.Request) (any, error) {
 func (s *server) retries(r *http.Request) (any, error) {
 	a := get(s.attempts, r.PathValue("id"))
 	if a == nil {
-		return nil, missing("session attempt")
+		return nil, missing("session attempt id=" + r.PathValue("id"))
 	}
 	rows := make([]attemptInfo, len(a.session.attempts))
 	for i, item := range a.session.attempts {
@@ -418,7 +429,7 @@ func (s *server) history(key string, q url.Values) (any, error) {
 	if key != "" {
 		sess := get(s.sessions, key)
 		if sess == nil {
-			return nil, missing("session")
+			return nil, missing("session id=" + key)
 		}
 		// A session's attempts can interleave with other sessions. Its
 		// cursor is an attempt ID, not an index within the session.
@@ -432,7 +443,7 @@ func (s *server) history(key string, q url.Values) (any, error) {
 	} else if q.Has("project") {
 		project = s.byName[q.Get("project")]
 		if project == nil {
-			return nil, missing("project")
+			return nil, missing("project name=" + q.Get("project"))
 		}
 	}
 	names := q["workflow"]
@@ -456,7 +467,7 @@ func (s *session) info() map[string]any {
 func (s *server) sessionInfo(r *http.Request) (any, error) {
 	sess := get(s.sessions, r.PathValue("id"))
 	if sess == nil {
-		return nil, missing("session")
+		return nil, missing("session id=" + r.PathValue("id"))
 	}
 	return sess.info(), nil
 }

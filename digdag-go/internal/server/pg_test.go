@@ -44,7 +44,7 @@ func TestPostgresOperatorLocal(t *testing.T) {
 		o := opts
 		o.Workflow = name
 		o.Inputs.Properties = append(o.Inputs.Properties, extra...)
-		err := Local(o)
+		err := runLocalFixture(o)
 		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
 			t.Fatalf("%s: expected %q, got %v", name, want, err)
 		}
@@ -97,6 +97,59 @@ func TestPostgresOperatorLocal(t *testing.T) {
 	}
 	if err := db.QueryRow(`SELECT count(*)=6 FROM public.dest_tbl`).Scan(&ok); err != nil || !ok {
 		t.Fatalf("failed task left a write: %v", err)
+	}
+}
+
+func TestPostgresWriteTargetRecovery(t *testing.T) {
+	pg, db := parameterDB(t)
+	if _, err := db.Exec(`CREATE TABLE public.dest (n int); CREATE SCHEMA other`); err != nil {
+		t.Fatal(err)
+	}
+	settings := directorySettings(t)
+	settings.Services.PG = config.Endpoints{"db.example:5432"}
+	settings.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAA=="
+	var a attemptInfo
+	var rows []run.TaskState
+	set := func(f fixture, key, value string) {
+		t.Helper()
+		data, _ := json.Marshal(map[string]string{"value": value})
+		decode[struct{}](t, f.request("projects/1/secrets/pg."+key, data), 200)
+	}
+	withStore(t, settings, func(f fixture) {
+		f.push(t, "demo", "v1", "+write: {pg>: {data: 'insert into public.dest values (1)'}}\n")
+		for _, key := range []string{"host", "port", "database", "user", "password"} {
+			set(f, key, pg[key])
+		}
+		set(f, "schema", "public")
+		a = decode[attemptInfo](t, f.request("attempts", []byte(`{"workflowId":"1","sessionTime":"2016-01-01T00:00:00Z","params":{}}`)), 200)
+		f.finished(t, a, true)
+		rows = f.taskRows(t, a.ID)
+		if p := rows[1].StateParams.PollState; p == nil || p.QueryID == "" || p.QueryTarget != "" {
+			t.Fatal("public history lost the query ID or exposed its private binding")
+		}
+	})
+	for _, change := range []bool{true, false} {
+		waiting, _ := forkTask(t, settings, rows, "+job+write", "retry_waiting")
+		waiting.DisableExecutor = true
+		withStore(t, waiting, func(f fixture) {
+			if change {
+				// The same ID in a different schema would repeat the INSERT.
+				set(f, "schema", "other")
+			} else {
+				set(f, "password", pg["password"])
+			}
+		})
+		waiting.DisableExecutor = false
+		withStore(t, waiting, func(f fixture) {
+			f.finished(t, a, !change)
+			if change && !strings.Contains(f.taskRows(t, a.ID)[1].Error.Get("message").(string), "destination changed") {
+				t.Fatal("a pending write did not reject the changed destination")
+			}
+		})
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM public.dest`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("write executed %d times: %v", n, err)
 	}
 }
 

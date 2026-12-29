@@ -16,12 +16,8 @@ import (
 // Local uses an invocation-private session registry. The CLI alone owns
 // the root's resume file. Child attempts use the same project and worker
 // limit, but neither read nor write another workflow's local resume file.
-func Local(opts run.Options) error {
-	settings, err := opts.Inputs.Load("run")
-	if err != nil {
-		return err
-	}
-	policy, err := parseTimeouts(settings.Timeouts, settings.ExtendedSyntax)
+func Local(opts run.Options, settings config.Settings) error {
+	policy, err := parseTimeouts(settings.Timeouts, settings.ExtendedSyntax, settings.Services.Notification)
 	if err != nil {
 		return err // reject bad destinations before creating a session file
 	}
@@ -64,7 +60,7 @@ func (s *server) host(a *attempt) run.Host {
 	if s.params != nil {
 		h.Param = s.params.operate
 	}
-	if s.logRoot != nil {
+	if s.logRoot != nil || s.logStore != nil {
 		h.Log = func(task string) run.TaskLog { return s.taskLogger(a, task) }
 	}
 	if n := s.timeouts.notify; n != nil {
@@ -90,9 +86,16 @@ func (s *server) host(a *attempt) run.Host {
 			h.Project = watch.Dir
 		} else {
 			h.Workspace = func() (string, error) { return workspace(a.def.archive.data) }
+			h.StoredZones = a.def.archive != nil && !a.def.archive.strictZones
 		}
-		h.Metadata = func(ctx context.Context, params *config.Object) (*config.Object, error) {
-			return s.metadata(ctx, a.def.Project.ID, params)
+		h.BQ = func(ctx context.Context, job run.BQTask) (*config.Object, *run.Poll, error) {
+			return s.runBQ(ctx, a, job)
+		}
+		h.Metadata = func(ctx context.Context, operator string, params *config.Object, poll run.PollState) (*config.Object, *run.Poll, error) {
+			if operator == "gcs_wait" {
+				return s.gcsMetadata(ctx, a.def.Project.ID, params, poll)
+			}
+			return s.metadata(ctx, a.def.Project.ID, params, poll)
 		}
 	}
 	if s.journal.store != nil {
