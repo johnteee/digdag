@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -149,6 +150,15 @@ func pgValue(kind string, raw any, csv bool) (any, error) {
 					}
 				}
 				return s, nil
+			}
+			// PostgreSQL sends NUMERIC as decimal text. Keep scale-zero
+			// values exact until an expression actually asks JS to use one.
+			if !strings.Contains(s, ".") {
+				if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+					return n, nil
+				} else if errors.Is(err, strconv.ErrRange) {
+					return json.Number(s), nil // Same representation as config.DecodeJSON on replay.
+				}
 			}
 			if n, err := strconv.ParseFloat(s, 64); err == nil && !math.IsInf(n, 0) && !math.IsNaN(n) {
 				return n, nil

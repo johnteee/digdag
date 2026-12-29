@@ -100,6 +100,40 @@ func TestPostgresOperatorLocal(t *testing.T) {
 	}
 }
 
+func TestPostgresNumericHistory(t *testing.T) {
+	pg, _ := parameterDB(t)
+	settings := directorySettings(t)
+	settings.EncryptionKey = "AAAAAAAAAAAAAAAAAAAAAA=="
+	var attempt attemptInfo
+	check := func(f fixture) {
+		t.Helper()
+		row := f.taskRows(t, attempt.ID)[1]
+		results, err := row.Store.Nested("pg")
+		if err != nil || results == nil {
+			t.Fatalf("missing pg results: %v", err)
+		}
+		first, err := results.Nested("last_results")
+		if err != nil || first == nil || first.Get("large") != int64(9007199254740993) ||
+			first.Get("wide") != json.Number("-9223372036854775809") || first.Get("scaled") != 5.0 {
+			t.Fatalf("numeric store: %v (%v)", first, err)
+		}
+	}
+	withStore(t, settings, func(f fixture) {
+		f.push(t, "numbers", "v1", `+read:
+  pg>: {data: 'select 9007199254740993::numeric as large, -9223372036854775809::numeric as wide, 5.00::numeric as scaled'}
+  store_last_results: first
+`)
+		for _, key := range []string{"host", "user", "database", "port", "password"} {
+			data, _ := json.Marshal(map[string]string{"value": pg[key]})
+			decode[struct{}](t, f.request("projects/1/secrets/pg."+key, data), 200)
+		}
+		attempt = decode[attemptInfo](t, f.request("attempts", []byte(`{"workflowId":"1","sessionTime":"2016-01-01T00:00:00Z","params":{}}`)), 200)
+		f.finished(t, attempt, true)
+		check(f)
+	})
+	withStore(t, settings, check)
+}
+
 func TestPostgresWriteTargetRecovery(t *testing.T) {
 	pg, db := parameterDB(t)
 	if _, err := db.Exec(`CREATE TABLE public.dest (n int); CREATE SCHEMA other`); err != nil {
