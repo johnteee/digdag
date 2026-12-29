@@ -84,7 +84,7 @@ Trusted users only; loopback listener, optional Basic authentication, no sandbox
     Global workflows: --order asc|desc
   digdag-go sessions [PROJECT [WORKFLOW]] | session ID
   digdag-go attempts [SESSION_ID] [--include-retried] | attempt ID | tasks ATTEMPT_ID
-    --format json|java  JSON (default) or Java CLI text for attempts, attempt, tasks and task
+    --format json|java  JSON (default) or Java CLI text for sessions, session, attempts, attempt, tasks and task
     Lists: -i, --last-id ID (exclusive); -s, --page-size N (attempts and project sessions)
     Aliases: project, workflow, session, task, schedule, logs
   digdag-go secrets (--local | --project NAME) [--set KEY=VALUE... | --delete KEY...]

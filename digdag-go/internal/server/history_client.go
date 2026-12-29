@@ -45,16 +45,41 @@ func (c client) javaHistory(out io.Writer, action, path string, args []string) e
 			}
 		}
 		return nil
+	case "sessions":
+		// GET /api/sessions/{id} is a single object; lists stay collections.
+		if strings.HasPrefix(path, "sessions/") && !strings.Contains(path, "?") {
+			var s sessionInfo
+			if err := c.get(path, &s); err != nil {
+				return err
+			}
+			return printSession(out, &s)
+		}
+		var page struct{ Sessions []sessionInfo }
+		if err := c.get(path, &page); err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintln(out, "Sessions:"); err != nil {
+			return err
+		}
+		if len(page.Sessions) == 0 {
+			fmt.Fprintln(os.Stderr, "Use `digdag-go start` to start a session.")
+		}
+		for i := range slices.Backward(page.Sessions) {
+			if err := printSession(out, &page.Sessions[i]); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	// Use the wire data, including arbitrary operator state, not the Go
 	// scheduler's narrower retry state. Keep the order of configuration keys.
 	var page struct {
 		Tasks []struct {
-			ID                                            id
-			FullName, State                               string
-			ParentID                                      *id
-			Upstreams                                     []id
-			StartedAt, UpdatedAt                          *time.Time
+			ID                                             id
+			FullName, State                                string
+			ParentID                                       *id
+			Upstreams                                      []id
+			StartedAt, UpdatedAt                           *time.Time
 			Config, ExportParams, StoreParams, StateParams config.Object
 		}
 	}
@@ -124,5 +149,50 @@ func printAttempt(out io.Writer, a *attemptInfo) error {
 	}
 	_, err = fmt.Fprintf(out, "  session id: %s\n  attempt id: %s\n  uuid: %s\n  project: %s\n  workflow: %s\n  session time: %s\n  retry attempt name: %s\n  params: %s\n  created at: %s\n  finished at: %s\n  kill requested: %t\n  status: %s\n\n",
 		a.SessionID, a.ID, a.SessionUUID, a.Project.Name, a.Workflow.Name, when.Format(instantFormat), name, params, historyTime(&a.CreatedAt), historyTime(a.FinishedAt), a.CancelRequested, status)
+	return err
+}
+
+type sessionInfo struct {
+	ID          id              `json:"id"`
+	SessionUUID string          `json:"sessionUuid"`
+	Project     ref             `json:"project"`
+	Workflow    ref             `json:"workflow"`
+	SessionTime string          `json:"sessionTime"`
+	LastAttempt *attemptSummary `json:"lastAttempt"`
+}
+
+func printSession(out io.Writer, s *sessionInfo) error {
+	when, err := time.Parse(time.RFC3339, s.SessionTime)
+	if err != nil || s.ID == "" || s.SessionUUID == "" || s.Project.Name == "" || s.Workflow.Name == "" {
+		return errors.New("invalid session response")
+	}
+	attemptID, retry, params, created, status := "", "", "", "", "pending"
+	kill := false
+	if a := s.LastAttempt; a != nil {
+		if a.ID == "" || a.Params == nil || a.CreatedAt.IsZero() {
+			return errors.New("invalid session response")
+		}
+		attemptID = string(a.ID)
+		if a.RetryName != nil {
+			retry = *a.RetryName
+		}
+		params, err = config.OperatorJSON(a.Params)
+		if err != nil {
+			return err
+		}
+		created = historyTime(&a.CreatedAt)
+		kill = a.CancelRequested
+		// ShowSession reports a finished failure as error, including a kill.
+		switch {
+		case a.Success:
+			status = "success"
+		case a.Done:
+			status = "error"
+		default:
+			status = "running"
+		}
+	}
+	_, err = fmt.Fprintf(out, "  session id: %s\n  attempt id: %s\n  uuid: %s\n  project: %s\n  workflow: %s\n  session time: %s\n  retry attempt name: %s\n  params: %s\n  created at: %s\n  kill requested: %t\n  status: %s\n\n",
+		s.ID, attemptID, s.SessionUUID, s.Project.Name, s.Workflow.Name, when.Format(instantFormat), retry, params, created, kill, status)
 	return err
 }

@@ -153,7 +153,7 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 		values["-s"], values["--page-size"] = &opts.PageSize, &opts.PageSize
 	}
 	switch action {
-	case "attempts", "attempt", "tasks", "task":
+	case "attempts", "attempt", "tasks", "task", "sessions":
 		values["--format"] = &opts.Format
 	}
 	if action == "start" || action == "retry" || action == "backfill" || action == "reschedule" {
