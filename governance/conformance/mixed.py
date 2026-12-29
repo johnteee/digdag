@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 
+from recovery import finished
 from run import Digdag, FIXTURES, HERE, HOST, SESSION, Server, expect, server_cases
 
 
@@ -235,6 +236,87 @@ def secrets(server, pid):
     print('  PASS project secret set, list and delete', flush=True)
 
 
+def backfill(server):
+    # Keep this project off the bundle/daily10 schedule used above.
+    root = server.client.root
+    effects = root / 'fill-effects'
+    effects.mkdir()
+    project = root / 'fillproj'
+    project.mkdir()
+    (project / 'daily.dig').write_text(
+        'timezone: UTC\n\n'
+        'schedule:\n'
+        '  daily>: 10:00:00\n\n'
+        '+mark:\n'
+        '  sh>: |\n'
+        f'    printf \'%s|%s\\n\' "${{session_date_compact}}" "${{last_executed_session_time}}" >> {effects}/order\n'
+        f'    printf \'%s\\n\' "${{last_executed_session_time}}" > {effects}/prev_${{session_date_compact}}\n'
+        '    test "${session_date_compact}" != 20160102\n')
+    server.cli('push', 'fillproj', '--project', str(project), '--schedule-from', '2291-02-06 10:00:00 +0000')
+    sched, = [row for row in server.api('schedules')['schedules'] if row['project']['name'] == 'fillproj']
+    key = sched['id']
+    expect('fill workflow', sched['workflow']['name'], 'daily')
+    position = (sched['nextRunTime'], sched['nextScheduleTime'])
+    expect('future schedule', position, ('2291-02-06T10:00:00Z', '2291-02-06T00:00:00+00:00'))
+    text = server.cli('backfill', key, '--from', SESSION, '--count', '3', '--name', 'jan')
+    expect('named periods', rows(text, 'project', 'workflow', 'session time', 'retry attempt name'),
+           [('fillproj', 'daily', f'2016-01-0{day} 00:00:00 +0000', 'jan') for day in (1, 2, 3)])
+    submitted = [a for a in server.api('attempts?include_retried=true')['attempts']
+                 if a['project']['name'] == 'fillproj']
+    expect('submitted count', len(submitted), 3)
+    done = [finished(server, a, success=i != 2)
+            for i, a in enumerate(sorted(submitted, key=lambda a: a['sessionTime']), 1)]
+    expect('recorded names', [a['retryAttemptName'] for a in done], ['jan'] * 3)
+    expect('period status', [(a['sessionTime'], a['status'], a['success']) for a in done],
+           [('2016-01-01T00:00:00+00:00', 'success', True),
+            ('2016-01-02T00:00:00+00:00', 'error', False),
+            ('2016-01-03T00:00:00+00:00', 'success', True)])
+    expect('previous executed', [a['params'].get('last_executed_session_time') for a in done],
+           [None, '2016-01-01T00:00:00+00:00', '2016-01-02T00:00:00+00:00'])
+    expect('execution order', (effects / 'order').read_text(),
+           '20160101|\n20160102|2016-01-01T00:00:00+00:00\n20160103|2016-01-02T00:00:00+00:00\n')
+    expect('period markers', sorted(p.name for p in effects.iterdir()),
+           ['order', 'prev_20160101', 'prev_20160102', 'prev_20160103'])
+    expect('marker predecessors', [(effects / f'prev_2016010{day}').read_text() for day in (1, 2, 3)],
+           ['\n', '2016-01-01T00:00:00+00:00\n', '2016-01-02T00:00:00+00:00\n'])
+    held = server.api('schedules/' + key)
+    expect('schedule after named backfill', (held['nextRunTime'], held['nextScheduleTime']), position)
+
+    before = server.api('attempts?include_retried=true')['attempts']
+    files = {p.name: p.read_bytes() for p in effects.iterdir()}
+    # Last period already has this name; an earlier new day must not be published.
+    body = {'fromTime': '2015-12-31T00:00:00Z', 'count': 2, 'attemptName': 'jan', 'dryRun': False}
+    with contextlib.closing(http.client.HTTPConnection(HOST, server.port, timeout=5)) as conn:
+        conn.request('POST', f'/api/schedules/{key}/backfill', json.dumps(body), {'Content-Type': 'application/json'})
+        reply = conn.getresponse()
+        expect('overlap HTTP status', reply.status, 409)
+        expect('conflict status', json.load(reply)['status'], 409)
+    text = server.cli('backfill', key, '--from', '2015-12-31', '--count', '2', '--name', 'jan', code=1)
+    if '409' not in text:
+        raise ValueError('CLI conflict omitted HTTP 409')
+    expect('no partial attempt', server.api('attempts?include_retried=true')['attempts'], before)
+    expect('no extra marker', {p.name: p.read_bytes() for p in effects.iterdir()}, files)
+
+    text = server.cli('backfill', 'fillproj', 'daily', '--from', '2016-01-06', '--count', '1', '--name', 'gap')
+    expect('gap period', rows(text, 'project', 'workflow', 'session time', 'retry attempt name'),
+           [('fillproj', 'daily', '2016-01-06 00:00:00 +0000', 'gap')])
+    gap, = [a for a in server.api('attempts?include_retried=true')['attempts']
+            if a['project']['name'] == 'fillproj' and a['retryAttemptName'] == 'gap']
+    gap = finished(server, gap)
+    expect('gap status', (gap['sessionTime'], gap['status'], gap['success']),
+           ('2016-01-06T00:00:00+00:00', 'success', True))
+    expect('gap predecessor', gap['params'].get('last_executed_session_time'), '2016-01-03T00:00:00+00:00')
+    expect('order after gap', (effects / 'order').read_text(),
+           '20160101|\n20160102|2016-01-01T00:00:00+00:00\n'
+           '20160103|2016-01-02T00:00:00+00:00\n20160106|2016-01-03T00:00:00+00:00\n')
+    expect('markers after gap', sorted(p.name for p in effects.iterdir()),
+           ['order', 'prev_20160101', 'prev_20160102', 'prev_20160103', 'prev_20160106'])
+    expect('gap marker', (effects / 'prev_20160106').read_text(), '2016-01-03T00:00:00+00:00\n')
+    held = server.api('schedules/' + key)
+    expect('schedule after gap', (held['nextRunTime'], held['nextScheduleTime']), position)
+    print('  PASS named backfill, failure continue, gap, overlap conflict', flush=True)
+
+
 def authentication(daemon, cli, java):
     """Exercise a protected server separately from the anonymous retry cases."""
     password = os.urandom(16).hex()
@@ -310,6 +392,7 @@ def main():
                 pid = archives(server, runtime(binaries[host], root / 'packer'))
                 schedule(server, pid)
                 secrets(server, pid)
+                backfill(server)
             authentication(runtime(binaries[host], root / 'auth-server'),
                            runtime(binaries[client], root / 'auth-client'), client == java)
         observed.append(pair)

@@ -222,6 +222,22 @@ python3 -B governance/conformance/corpus.py pkg/digdag-0.10.6-SNAPSHOT.jar digda
 
 `ISSUES` makes the inventory exit 1, as do failures and execution differences. The repository includes intentionally invalid inputs and unsupported services. `REVIEW`, `REFERENCE-REJECTED` and `NOT-DISPATCHED` are observations, not execution matches. The operator inventory is heuristic. Only four reviewed, hash-checked local cases can run: basic output, failure, dependency order with resume and rerun, and a conditional retry with a changed parameter. Compare exit codes, output lines, shell dispatch order and created files in fresh workspaces. Parallel siblings may run in either order; a saved success must not dispatch again. To repeat just those executions, add `--skip-reference-check --skip-static`. These checks do not change the pinned `run.py` baseline.
 
+### Prepared acceptance projects
+
+Keep raw inventory findings separate from [prepared projects](conformance/prepared.py). Some Java acceptance tests arrange files under different directories, insert a published project ID or substitute the SLA clock before use. The driver checks the hash of each executable fixture, uses its own fixed layouts and accepts no project or endpoint arguments. Run both trusted builds with Python 3 available to `py>`:
+
+```sh
+python3 -B governance/conformance/prepared.py pkg/digdag-0.10.6-SNAPSHOT.jar digdag-go/build/digdag-go
+```
+
+Select a group with `--case` (repeatable). Java runs first. Each server uses private, disposable `--memory` history.
+
+- `local`: compare `call>` working directories and all three nested `_workdir` values, rejection of conflicting `wait>` options and all 50 outputs of the nested parallel Python workflow.
+- `publication`: run the uploaded calls. Reject a variable group `_parallel` and invalid hourly schedule at push, but publish a variable loop and check both its successful outputs and its execution-time error.
+- `sessions`: compare Java stdout with Go `--format java` against the **same** server, including pagination, cancellation, retry, time offsets and parent/child status for `require>` by project ID and name. Check Go's default JSON separately.
+- `runtime`: compare the attempt parameters with actual task output under conflicting caller values, with and without a daily schedule.
+- `sla`: check receipt of the default alert and silence with `alert: false` **after** the monitor fired. The Java test's `localhost` notification URL is a separate control: Go refuses it. Both builds must deliver to `127.0.0.1`.
+
 ### Mixed clients and servers
 
 Two arguments to `run.py` still pair each CLI with its **own** server. To exercise both directions and both same-build controls, build the Java reference above and run the [mixed matrix](conformance/mixed.py) from the repository root:
@@ -236,6 +252,7 @@ Use the checkout's Java `0.10.6-SNAPSHOT` and Go `0.10.6-go`. Each pair gets a f
 - Run the five `retry` cases unchanged. Read the original failure, latest session, ordered attempts and tasks through the client. A late ordinary conflict must identify the latest attempt; a repeated name must identify that named attempt.
 - Upload an archive made by the **server build's CLI** after the source changes. Push the new source. Compare the stored upload bytes, download the old and latest revisions, reject a missing revision, and check the nested script's output and log on both executions.
 - Check [logical time](#inv-schedule-001-logical-time) for `daily10.dig`, disable and re-enable its schedule, and verify that previewing two backfill periods creates no attempts. Set, list and delete a synthetic project key.
+- Run a named three-period backfill. Period two fails but counts as the predecessor of period three. A second request with only its last period in conflict must fail with HTTP 409 and leave no partial history or output. Backfill across a gap and verify the predecessor, ordered effects and unchanged schedule cursor.
 - Start a separate `--memory` server with synthetic Basic credentials. Check public version discovery, missing credentials at preflight, a wrong password on upload with preflight disabled, and a successful authenticated upload. Only the authorized revision may exist. This tests the loopback API, not the proxy or public connectivity.
 
 All four pairs must finish. The matrix reuses the pinned retry inputs but is not itself fingerprinted by `check.py`. It checks client-visible values, not identical formatting, database migration, concurrent submissions or the separate `reset` observation.
@@ -258,7 +275,7 @@ For a longer Go run, add `--checkpoints 500 1500 3000` and optionally `--pause 1
 
 **Decision for Go (2026-12-28, GO-90).** Preserve one active history writer, not Java's shared queue. An explicit [PostgreSQL standby](../README.md#postgresql-standby) must acquire the same lock before reading history, serving or dispatching. A normal second start still fails. [Check handover](../digdag-go/internal/server/postgres_test.go) with a reservation made **after** the wait begins: keep the same session and attempt, run the queued command once, reject a stale write and preserve the 409 conflict. Cancel a wait and reject an empty store or incompatible pending settings. For a process check use a private cluster per build and the held POST above. Kill the actual Java lease holder; for Go also suspend the active process, disconnect only its history session, then resume it after takeover. Check the receiver, not just the attempt status. The old process can outlive its authority to write history; no automatic retry of an unknown effect.
 
-Use [standby.py](conformance/standby.py) for both Go process failures. Supply a PostgreSQL **server** bin directory, not a client-only installation. Each case creates its own cluster. The waiting process must not listen while the holder is alive. After takeover, inspect the receiver, the queued script's trace, task IDs, resume refusals and history before and after a normal restart.
+CI also runs [standby.py](conformance/standby.py) for both Go process failures. Supply a PostgreSQL **server** bin directory, not a client-only installation. Each case creates its own cluster. The waiting process must not listen while the holder is alive. After takeover, inspect the receiver, the queued script's trace, task IDs, resume refusals and history before and after a normal restart.
 
 ```sh
 python3 -B governance/conformance/standby.py digdag-go/build/digdag-go --pg-bin "$(pg_config --bindir)"
