@@ -453,8 +453,8 @@ func (s *scanner) require(t *Task, all *config.Object, f config.Field) {
 	if v := all.Get("rerun_on"); all.Has("rerun_on") && !dynamic(v) && v != "none" && v != "all" && v != "failed" {
 		s.problem(t.FullName, f, "invalid require> rerun_on")
 	}
-	if v := all.Get("ignore_failure"); all.Has("ignore_failure") && !dynamic(v) {
-		if _, err := boolean(v); err != nil {
+	if v := all.Get("ignore_failure"); v != nil && !dynamic(v) {
+		if _, err := config.Boolean(v); err != nil {
 			s.problem(t.FullName, f, "invalid require> ignore_failure")
 		}
 	}

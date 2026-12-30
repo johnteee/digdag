@@ -99,3 +99,42 @@ func TestDependencyErrorsCannotBeIgnored(t *testing.T) {
 	invoke(t, "positive integer", "parent", "-Xexecutor.attempt_max_run=0")
 	expectMissing(t, "wrong")
 }
+
+func TestRequireIgnoreFailureMatrix(t *testing.T) {
+	// C records dispatch before the child fails. A records continuation.
+	for _, tc := range []struct{ name, option, wantErr, trace string }{
+		{"omitted", "", "Dependent workflow failed.", "C"},
+		{"true", ", ignore_failure: true", "", "CA"},
+		{"false", ", ignore_failure: false", "Dependent workflow failed.", "C"},
+		{"one", ", ignore_failure: 1", "", "CA"},
+		{"zero", ", ignore_failure: 0", "Dependent workflow failed.", "C"},
+		{"quoted", `, ignore_failure: "1"`, "ignore_failure: expected true or false", ""},
+		{"null", ", ignore_failure: null", "Dependent workflow failed.", "C"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(project(t))
+			write(t, "child.dig", "+effect: {sh>: printf C >> trace}\n+fail: {fail>: expected failure}\n")
+			write(t, "parent.dig", "+require: {require>: child"+tc.option+"}\n+after: {sh>: printf A >> trace}\n")
+			invoke(t, tc.wantErr, "parent", "-t", "2016-01-01")
+			if tc.trace == "" {
+				expectMissing(t, "trace")
+			} else {
+				expectFile(t, "trace", tc.trace)
+			}
+		})
+	}
+}
+
+func TestRequireIgnoreFailureCompat(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "child.dig", "+run: {fail>: expected failure}\n")
+	write(t, "parent.dig", `+ignore: {require>: child, ignore_failure: 1}
++strict: {require>: child, ignore_failure: 0}
++default: {require>: child, ignore_failure: null}
++dynamic: {require>: child, ignore_failure: '${ignore}'}
+`)
+	expectIssues(t, compatibility(t, false, "check", "--compat", "--target", "local"), "0 static issues")
+	write(t, "parent.dig", "+dep: {require>: child, ignore_failure: '1'}\n")
+	out := compatibility(t, true, "check", "--compat", "--target", "local")
+	expectIssues(t, out, "invalid require> ignore_failure")
+}

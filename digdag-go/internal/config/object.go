@@ -38,8 +38,8 @@ func (o *Object) Has(key string) bool {
 	return ok
 }
 
-// Boolean follows Jackson's coercion for HTTP and S3 options. Callers with
-// a non-false default must distinguish a missing/null value from the string
+// Boolean follows Jackson's coercion for boolean options. Callers that
+// default to true must distinguish a missing/null value from the string
 // "null", which explicitly selects false.
 func Boolean(value any) (bool, error) {
 	switch v := value.(type) {

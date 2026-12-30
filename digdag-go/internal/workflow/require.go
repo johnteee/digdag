@@ -32,11 +32,9 @@ func Require(all, local *config.Object) (Requirement, error) {
 		return req, errors.New("require> session_time must be an ISO timestamp with a timezone")
 	}
 	req.Time = instant.Truncate(time.Second)
-	if all.Has("ignore_failure") {
-		req.IgnoreFailure, err = boolean(all.Get("ignore_failure"))
-		if err != nil {
-			return req, fmt.Errorf("ignore_failure: %w", err)
-		}
+	req.IgnoreFailure, err = config.Boolean(all.Get("ignore_failure"))
+	if err != nil {
+		return req, fmt.Errorf("ignore_failure: %w", err)
 	}
 	if all.Has("rerun_on") {
 		switch all.Get("rerun_on") {
@@ -86,17 +84,15 @@ func Wait(all *config.Object) (duration, interval time.Duration, blocking bool, 
 	if err != nil {
 		return
 	}
-	if all.Has("blocking") {
-		blocking, err = boolean(all.Get("blocking"))
-		if err != nil {
-			return 0, 0, false, fmt.Errorf("blocking: %w", err)
-		}
+	blocking, err = config.Boolean(all.Get("blocking"))
+	if err != nil {
+		return 0, 0, false, fmt.Errorf("blocking: %w", err)
 	}
-	if all.Has("poll_interval") {
+	if poll := all.Get("poll_interval"); poll != nil {
 		if blocking {
 			return 0, 0, false, errors.New("poll_interval can't be specified with blocking:true")
 		}
-		interval, err = schedule.ParseDuration("poll_interval", fmt.Sprint(all.Get("poll_interval")))
+		interval, err = schedule.ParseDuration("poll_interval", fmt.Sprint(poll))
 		interval = max(time.Second, interval)
 	}
 	return

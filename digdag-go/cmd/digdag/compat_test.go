@@ -428,3 +428,22 @@ func TestCompatIncomplete(t *testing.T) {
 		expectIssues(t, out, "inputs:", "unsupported operator td>")
 	}
 }
+
+func TestCompatWaitBlockingOptions(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+hold: {wait>: 1s, blocking: 1, poll_interval: null}
++poll: {wait>: 1s, blocking: 0, poll_interval: 1s}
++default: {wait>: 1s, blocking: null}
+`)
+	expectIssues(t, compatibility(t, false, "check", "--compat"), "0 static issues")
+
+	for _, tc := range []struct{ options, want string }{
+		{`blocking: "1"`, "blocking: expected true or false"},
+		{"blocking: 1, poll_interval: 1s", "poll_interval can't be specified with blocking:true"},
+	} {
+		write(t, "job.dig", "+pause: {wait>: 1s, "+tc.options+"}\n+after: {sh>: touch wrong}\n")
+		expectIssues(t, compatibility(t, true, "check", "--compat"), "+job+pause: wait> invalid")
+		invoke(t, tc.want, "job", "--no-save", "-t", "2016-01-01")
+		expectMissing(t, "wrong")
+	}
+}

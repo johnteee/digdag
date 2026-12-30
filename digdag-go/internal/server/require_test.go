@@ -162,6 +162,32 @@ func TestRequireRerunAndCrashBoundaries(t *testing.T) {
 	}
 }
 
+func TestWaitBlockingModes(t *testing.T) {
+	t.Parallel()
+	f := startFixture(t)
+	out := filepath.Join(t.TempDir(), "effects")
+	workflowID := f.push(t, "demo", "one", fmt.Sprintf(`+timers:
+  _parallel: true
+  +hold: {wait>: 1s, blocking: 1, poll_interval: null}
+  +poll: {wait>: 1s, blocking: 0, poll_interval: 1s}
+  +default: {wait>: 1s, blocking: null}
++after: {sh>: 'printf done >> %q'}
+`, out))
+	body := fmt.Sprintf(`{"workflowId":%q,"sessionTime":"2016-01-01T00:00:00Z","params":{}}`, workflowID)
+	a := decode[attemptInfo](t, f.request("attempts", []byte(body)), 200)
+	f.finished(t, a, true)
+	checkEffects(t, out, "done")
+	var polled []string
+	for _, row := range f.taskRows(t, a.ID) {
+		if row.StateParams.PollState != nil && row.StateParams.WaitStart != 0 {
+			polled = append(polled, row.FullName)
+		}
+	}
+	if strings.Join(polled, ",") != "+job+timers+poll,+job+timers+default" {
+		t.Fatalf("unexpected polling tasks: %v", polled)
+	}
+}
+
 func TestWaitReleasesSlotAndKeepsStart(t *testing.T) {
 	t.Parallel()
 	settings := directorySettings(t)
