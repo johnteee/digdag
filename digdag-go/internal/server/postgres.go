@@ -229,7 +229,7 @@ func openPostgres(ctx context.Context, db map[string]string, allowed config.Endp
 	defer cancel()
 	if err := p.initialize(initCtx, mode == postgresPrimary && db["migrate"] != "false"); err != nil {
 		p.Close()
-		if mode == postgresStandby && errors.Is(err, errPostgresUninitialized) {
+		if mode == postgresStandby && errors.Is(err, errStoreUninitialized) {
 			return nil, errors.New("server.standby requires an initialized Go PostgreSQL database")
 		}
 		return nil, err
@@ -271,8 +271,6 @@ func (p *postgres) lock(ctx context.Context, standby bool) error {
 	}
 }
 
-var errPostgresUninitialized = errors.New("database.migrate=false: Go database is not initialized")
-
 // Separate, versioned Go data only. Do not create even an empty schema
 // beside Java tables, or bootstrap a new log when a marker is missing.
 func (p *postgres) initialize(ctx context.Context, create bool) error {
@@ -291,7 +289,7 @@ func (p *postgres) initialize(ctx context.Context, create bool) error {
 		return nil
 	}
 	if !create {
-		return errPostgresUninitialized
+		return errStoreUninitialized
 	}
 	// One simple-query message is a single PostgreSQL transaction.
 	_, err = p.conn.ExecContext(ctx, `CREATE SCHEMA digdag_go;
@@ -314,27 +312,7 @@ func (p *postgres) replay(apply func([]byte) error) error {
 	if err := p.conn.QueryRowContext(ctx, `SELECT position FROM digdag_go.head WHERE version=1 AND `+ownsLock).Scan(&end); err != nil {
 		return errHistory
 	}
-	rows, err := p.conn.QueryContext(ctx, `SELECT position,entry FROM digdag_go.journal ORDER BY position`)
-	if err != nil {
-		return errHistory
-	}
-	defer rows.Close()
-	var count int64
-	for rows.Next() {
-		var pos int64
-		var data sql.RawBytes
-		count++
-		if rows.Scan(&pos, &data) != nil || pos != count {
-			return errHistory
-		}
-		if err := apply(data); err != nil {
-			return err
-		}
-	}
-	if rows.Err() != nil || count != end {
-		return errHistory
-	}
-	return nil
+	return replaySQL(ctx, p.conn, `SELECT position,entry FROM digdag_go.journal ORDER BY position`, end, apply)
 }
 
 func (p *postgres) append(seq int64, data []byte) error {

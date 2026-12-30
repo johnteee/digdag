@@ -103,6 +103,14 @@ func newServer(ctx context.Context, settings config.Settings) (*server, error) {
 	if err := workflow.ValidateParams(settings.Params); err != nil {
 		return nil, err
 	}
+	if settings.Database["type"] == "sqlite" {
+		if settings.DatabaseDir != "" {
+			return nil, errors.New("database.type conflicts with --database")
+		}
+		if err := sqliteSettings(settings.Database); err != nil {
+			return nil, err
+		}
+	}
 	var flows, storedFlows []workflow.Workflow
 	var liveErr error
 	if settings.Scheduler != nil {
@@ -124,7 +132,7 @@ func newServer(ctx context.Context, settings config.Settings) (*server, error) {
 				if !directoryHasHistory(dir) {
 					return nil, liveErr
 				}
-			} else if settings.Database["type"] != "postgresql" {
+			} else if settings.Database["type"] != "postgresql" && settings.Database["type"] != "sqlite" {
 				return nil, liveErr
 			}
 		}
@@ -134,7 +142,7 @@ func newServer(ctx context.Context, settings config.Settings) (*server, error) {
 		return nil, err
 	}
 	settings.EncryptionKey = ""
-	dir, db := settings.DatabaseDir, settings.Database
+	dir, db := historyDir(settings), settings.Database
 	if db["type"] == "postgresql" && db["database"] != "" && db["database"] == settings.ParamServer["database"] {
 		return nil, errors.New("param_server.database must be separate from the history database")
 	}
@@ -169,13 +177,10 @@ func newServer(ctx context.Context, settings config.Settings) (*server, error) {
 		s.closeServices()
 		return nil, err
 	}
-	// A live-file timezone fallback may open an existing PostgreSQL
-	// schema only. Keep the caller's migrate value so validation still
-	// rejects anything other than true or false.
-	existingOnly := liveErr != nil && db["type"] == "postgresql"
-	if err := s.openStore(dir, db, settings.ParamServer, existingOnly); err != nil {
+	// A live-file timezone fallback may only inspect existing history.
+	if err := s.openStore(dir, db, settings.ParamServer, liveErr != nil); err != nil {
 		s.closeServices()
-		if liveErr != nil && errors.Is(err, errPostgresUninitialized) {
+		if liveErr != nil && errors.Is(err, errStoreUninitialized) {
 			return nil, liveErr
 		}
 		return nil, err
@@ -278,9 +283,13 @@ func Serve(settings config.Settings) error {
 	mode := "--memory"
 	if s.journal.store != nil {
 		defer s.journal.store.Close()
-		mode = "--database"
-		if settings.DatabaseDir == "" {
+		switch settings.Database["type"] {
+		case "sqlite":
+			mode = "SQLite"
+		case "postgresql":
 			mode = "PostgreSQL"
+		default:
+			mode = "--database"
 		}
 	}
 	if ctx.Err() != nil {

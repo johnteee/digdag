@@ -63,7 +63,7 @@ func prepareScheduler(settings *config.Settings) error {
 	if err != nil {
 		return err
 	}
-	for _, dir := range []string{settings.DatabaseDir, settings.TaskLog, settings.AccessLog} {
+	for _, dir := range []string{historyDir(*settings), settings.TaskLog, settings.AccessLog} {
 		if dir != "" {
 			if err := separateDirs(watch.Dir, dir); err != nil {
 				return fmt.Errorf("scheduler project and storage: %w", err)

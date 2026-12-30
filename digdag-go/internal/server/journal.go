@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,8 +15,9 @@ import (
 )
 
 var (
-	errHistory = errors.New("unrecognized or damaged Digdag Go history; use a separate empty store or restore a backup")
-	errWrite   = &apiError{503, "storage unavailable; outcome unknown, inspect history and effects before retrying"}
+	errHistory            = errors.New("unrecognized or damaged Digdag Go history; use a separate empty store or restore a backup")
+	errWrite              = &apiError{503, "storage unavailable; outcome unknown, inspect history and effects before retrying"}
+	errStoreUninitialized = errors.New("database.migrate=false: Go database is not initialized")
 )
 
 // Each record is one atomic change, not a snapshot of all preceding history.
@@ -69,6 +72,38 @@ func (j *journal) commit(c change) error {
 	return nil
 }
 
+// Validate the contiguous sequence and its committed end on both SQL stores.
+func replaySQL(ctx context.Context, conn *sql.Conn, query string, end int64, apply func([]byte) error) error {
+	rows, err := conn.QueryContext(ctx, query)
+	if err != nil {
+		return errHistory
+	}
+	defer rows.Close()
+	var count int64
+	for rows.Next() {
+		var pos int64
+		var data sql.RawBytes
+		count++
+		if rows.Scan(&pos, &data) != nil || pos != count {
+			return errHistory
+		}
+		if err := apply(data); err != nil {
+			return err
+		}
+	}
+	if rows.Err() != nil || count != end {
+		return errHistory
+	}
+	return nil
+}
+
+func historyDir(settings config.Settings) string {
+	if settings.Database["type"] == "sqlite" {
+		return settings.Database["path"]
+	}
+	return settings.DatabaseDir
+}
+
 func (s *server) openStore(dir string, db, paramDB map[string]string, existingOnly bool) error {
 	var err error
 	j := &s.journal
@@ -84,10 +119,12 @@ func (s *server) openStore(dir string, db, paramDB map[string]string, existingOn
 			mode = postgresExisting
 		}
 		j.store, err = openPostgres(s.ctx, db, s.settings.Services.Database, mode)
+	case "sqlite":
+		j.store, err = openSQLite(dir, !existingOnly && db["migrate"] != "false")
 	case "", "memory":
 		for k := range db {
 			if k != "type" {
-				return fmt.Errorf("database.%s requires database.type=postgresql", k)
+				return fmt.Errorf("database.%s requires a configured database.type", k)
 			}
 		}
 		if dir == "" {
@@ -95,7 +132,7 @@ func (s *server) openStore(dir string, db, paramDB map[string]string, existingOn
 		}
 		j.store, err = openDirectory(dir)
 	default:
-		return errors.New("unsupported database.type: use postgresql, memory or --database DIR for Go history")
+		return errors.New("unsupported database.type: use sqlite, postgresql, memory or --database DIR for Go history")
 	}
 	if err != nil {
 		return err

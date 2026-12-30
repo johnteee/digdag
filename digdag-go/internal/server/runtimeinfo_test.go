@@ -154,6 +154,10 @@ func TestRuntimeInfoOutsideStorage(t *testing.T) {
 			t.Fatalf("allowed runtime info inside storage: %s", path)
 		}
 	}
+	sqlite := config.Settings{Database: map[string]string{"type": "sqlite", "path": db}}
+	if err := runtimeInfoOutside(filepath.Join(alias, sqliteName), sqlite); err == nil {
+		t.Fatal("allowed runtime info to overwrite SQLite through an alias")
+	}
 	if err := runtimeInfoOutside(filepath.Join(root, "runtime-info"), settings); err != nil {
 		t.Fatal(err)
 	}

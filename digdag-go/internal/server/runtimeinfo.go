@@ -127,7 +127,7 @@ func runtimeInfoTarget(path string, settings config.Settings) (string, error) {
 	}
 	// A file in place of a not-yet-created parent also blocks startup.
 	target := strings.ToLower(file) + "/"
-	dirs := []string{settings.DatabaseDir, settings.TaskLog, settings.AccessLog}
+	dirs := []string{historyDir(settings), settings.TaskLog, settings.AccessLog}
 	if settings.Scheduler != nil {
 		dirs = append(dirs, settings.Scheduler.Dir)
 	}

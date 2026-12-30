@@ -25,20 +25,34 @@ type directory struct {
 	offset   int64
 }
 
-func openDirectory(path string) (storage, error) {
+// Both local formats lock the directory before inspecting or initializing it.
+func lockDirectory(path string, create bool) (*os.File, error) {
 	path = filepath.Clean(path)
-	if err := os.MkdirAll(path, 0700); err != nil {
-		return nil, err
+	if create {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			return nil, err
+		}
 	}
 	dir, err := os.OpenFile(path, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
+		if !create && os.IsNotExist(err) {
+			return nil, errStoreUninitialized
+		}
 		return nil, err
 	}
-	d := &directory{dir: dir}
 	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		dir.Close()
 		return nil, errors.New("cannot lock Go database directory; use one server per store")
 	}
+	return dir, nil
+}
+
+func openDirectory(path string) (storage, error) {
+	dir, err := lockDirectory(path, true)
+	if err != nil {
+		return nil, err
+	}
+	d := &directory{dir: dir}
 	if err := d.open(); err != nil {
 		d.Close()
 		return nil, err
@@ -150,8 +164,12 @@ func (d *directory) Close() error {
 	if d.log != nil {
 		d.log.Close()
 	}
+	return unlockDirectory(d.dir)
+}
+
+func unlockDirectory(dir *os.File) error {
 	// A concurrent fork can hold another reference until exec. After the
 	// log is closed, don't make a new writer wait for that child to exec.
-	err := syscall.Flock(int(d.dir.Fd()), syscall.LOCK_UN)
-	return errors.Join(err, d.dir.Close())
+	err := syscall.Flock(int(dir.Fd()), syscall.LOCK_UN)
+	return errors.Join(err, dir.Close())
 }
