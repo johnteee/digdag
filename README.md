@@ -110,6 +110,8 @@ Local `run` saves each session under the UTC instant of `session_time`. An earli
 
 Task keys start with `+` and can be up to 255 characters **including** the `+`. Use the same characters as for workflow names, but `^` is allowed only **inside** a group, not in a file's top-level keys. For example, `+b^c` under `+outer` in `job.dig` is one task named `+job+outer+b^c`; refer to it as `+b^c` in a sibling's `_after`. A digit after `+` is fine. A bare `+` works as a key but not as a selector.
 
+A named task or group can be a mapping or an array of mappings. `+step: [{echo>: old}, {echo>: new}]` runs **once**, printing `new`. A later key replaces the whole value, including a nested task, without moving its position. `[]` is an empty group. Duplicate keys within one mapping, non-mapping entries and two different shorthand operators in the resulting task are errors.
+
 To inspect the project or preview a local run, from `digdag-go/`:
 
 ```sh
@@ -396,6 +398,7 @@ To run the isolated Redis tests from `digdag-go/`, use `DIGDAG_TEST_REDIS_BIN="$
 
 - `param_set>` writes the task's non-null scalar entries as strings in one transaction. Inherited parameters and `_export` can supply values, but aren't themselves entries. Leave the shorthand value blank: a non-null shorthand, explicit `_type` or `_command`, `_workdir` and even a scalar `_retry` are entries too. Lists and mappings (including a retry mapping) fail. Use a surrounding group for a retry policy that shouldn't become data.
 - `param_get>` maps each key to a **literal** store parameter name for checks and downstream tasks. Missing or expired keys give `""`. Each write resets the expiry to 7,776,000 seconds (90 days). PostgreSQL filters older rows without deleting them. Redis enforces its own TTL, so a record supplied without an expiry stays readable. The usual restrictions on stored parameters apply: don't target reserved settings such as `_command` or `session_id`. Order dependent reads after writes; independent writers can overwrite one another. Reusing a successful task reuses its recorded result, not a new lookup or write.
+- Reading a number written with `param_set>` gives a string, even in another project. For example, after storing `n: 123` and reading it back into `n`, `${n+1}` produces `1231`. Use `${Number(n)+1}` for arithmetic.
 - If a parameter task is interrupted, a commit isn't acknowledged or Redis reports mixed results, inspect the keys and [recovery state](#persistent-go-server-and-recovery) before retrying. A repeated write can change both the value and its expiry.
 
 #### HTTP requests
@@ -1048,6 +1051,8 @@ A command, HTTP request, SMTP send, `pg>` query, parameter operation or notifica
 
 Use the [restart and history checks](governance/README.md#persistent-restart-and-recovery) to exercise a fresh directory or temporary PostgreSQL cluster. They count finished attempts across pages, measure startup and memory, and interrupt a request after the receiver has seen it. They never open your existing store. Plan storage and restart time for your own workload; Go does not prune history.
 
+Two Go binaries can report the same `--version` without being identical. Before replacing a binary, run the [two-build check](governance/README.md#two-go-builds) with the intended pair on fresh stores. It tests reopening history, not schema migration or downgrade.
+
 ##### PostgreSQL standby
 
 By default a second server exits if the store is locked. For a waiting replacement, start the active server first, then run `./build/digdag-go server -c server.properties -Xserver.standby=true --port 65433` against the **same initialized Go database**. Match the active server's execution settings, authentication, encryption key and archive access. Use separate runtime-info files and local log directories. Local files and installed commands are not replicated. Standby is for `server` only, not `scheduler`, directory storage or `--memory`.
@@ -1081,6 +1086,7 @@ cp ../digdag-tests/src/test/resources/acceptance/schedule/daily10.dig "$project/
 ```
 
 - `schedules` shows the next session (midnight UTC here) and run (10:00 UTC). Use the schedule ID instead of `PROJECT WORKFLOW`, or `disable PROJECT` / `enable PROJECT` for all its schedules. A new revision preserves the disabled state and recalculates from the last timer admission, otherwise from `--schedule-from` or now. Removing `schedule` removes the entry.
+- Changing only `timezone` can move the next run. For example, after a `minutes_interval>: 2` timer fires in `Asia/Kathmandu`, switching to UTC makes the next period due one minute later instead of two. The previous admission keeps its original time.
 - `reschedule` moves forward only. Use `--skip N` from now or `--skip-to INSTANT` and optionally `--run-at INSTANT` to override just the run time. Instants use a numeric offset as above or Unix seconds. `skip_delayed_by: 1h 30m` skips periods more than that late.
 - `skip_on_overtime: true` skips periods while this workflow has an unfinished attempt. A kill or timeout request alone does not release it. Unlike Java, Go waits for `done: true` before admitting another scheduled attempt. With the local agent disabled this can skip multiple periods; the timer advances without queuing them for later.
 - Remove `--dry-run` to apply a change. Backfill aligns `--from` in the workflow timezone and stops **before** the next scheduled period. Without `--count` it requests every such period. A count beyond the available periods, or a reused attempt name in any of them, rejects the whole request. Use a stable `--name`: omitting it generates a new name and can repeat effects. Later periods wait for earlier attempts to finish, even after failure. Backfill does not move the timer.

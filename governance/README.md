@@ -236,6 +236,7 @@ Select a group with `--case` (repeatable). Java runs first. Each server uses pri
 - `catalog` (GO-120): compare `projects` and `workflows` with both clients against each server. Check empty and filtered pages, order, cursors, named lookups, missing names, hints and ordered YAML. **Decision for Go:** require `--format java` for text so existing JSON clients keep their lists and single-object lookups. Compare stdout and exit codes directly; exclude the Java version banner and use the native program name in stderr hints.
 - `local`: compare `call>` working directories and all three nested `_workdir` values, rejection of conflicting `wait>` options and all 50 outputs of the nested parallel Python workflow.
 - `include` (GO-123): run the [unchanged example](../examples/include.dig) and its four dependencies locally and via `push` and `start`. Compare local files, task logs, stores, published archive bytes and server task dependencies. The example writes `output.bzip2` but selects `output.bz2`; a printed path is not a file check. Separate local controls force opposite finish orders for the two writers of `path_deflate`. Removing `conditions.dig` must stop local execution and publication before any task runs.
+- `arrays` (GO-126): run a task written as an ordered array of mappings and its plain mapping equivalent. Check both task counts, local writes, published task order, dependencies and actual writes. Overwriting a child replaces its entire definition without moving it. Mixed entries, distinct shorthand operators and duplicate keys inside one mapping must fail at `check`, `run` and `push` without replacing the last good revision. Java reports HTTP 500 for the mixed array at upload; Go treats it as invalid input (400).
 - `publication`: run the uploaded calls. Reject a variable group `_parallel` and invalid hourly schedule at push, but publish a variable loop and check both its successful outputs and its execution-time error.
 - `sessions`: compare Java stdout with Go `--format java` against the **same** server, including pagination, cancellation, retry, time offsets and parent/child status for `require>` by project ID and name. Check Go's default JSON separately.
 - `runtime`: compare the attempt parameters with actual task output under conflicting caller values, with and without a daily schedule.
@@ -249,13 +250,18 @@ Run these paired checks with the same trusted builds as above. Use a non-root us
 jar=pkg/digdag-0.10.6-SNAPSHOT.jar
 go_bin=digdag-go/build/digdag-go
 python3 -B governance/conformance/pg_results.py "$jar" "$go_bin" --pg-bin "$(pg_config --bindir)"
+python3 -B governance/conformance/parameters.py "$jar" "$go_bin" --pg-bin "$(pg_config --bindir)" --redis-bin "$(dirname "$(command -v redis-server)")"
 python3 -B governance/conformance/python_errors.py "$jar" "$go_bin"
 python3 -B governance/conformance/admission.py "$jar" "$go_bin"
+python3 -B governance/conformance/rezoning.py "$jar" "$go_bin"
 ```
 
 - **[PostgreSQL results](conformance/pg_results.py) (GO-118).** Use restricted roles and separate workflow databases in a disposable cluster. Compare source values, `first` and `all` task stores on `--memory`, and downstream files on both `run` and server. **Decision for Go:** preserve scale-zero `NUMERIC` as JSON integers for new results, not the rounded JavaScript value. Retain the existing conversion for scaled values and do not rewrite history. [Check directory replay](../digdag-go/internal/server/pg_test.go) separately. Keep result mode read-only: Java can commit `INSERT ... RETURNING`; Go must fail with no row or downstream effect.
+- **[Shared parameters](conformance/parameters.py) (GO-127).** Supply both `redis-server` and `redis-cli` in the Redis directory. Use fresh PostgreSQL and Redis services for each build and mode (`run` and `server --memory`). One project writes an integer, a boolean and date-like text; another reads them and a missing key. Check site 0 records, server `storeParams` and downstream files: `typeof n` is `string`, `${n+1}` is `1231`, and a missing value is empty. After overwriting the date, repeat the same reader in a new session and check the old attempt too.
 - **[Python failures](conformance/python_errors.py) (GO-119).** Use the same interpreter for both builds and the reviewed [PyIT](../digdag-tests/src/test/java/acceptance/PyIT.java) layouts. Check local exit, failed task, actual task logs, `_error` echo and server task state. **Decision for Go:** preserve Java's exception content, including traceback entry boundaries and the handler's runtime suffix, so workflows can consume it. Keep Go's CLI summary layout and omit JVM frames. `tokenize.main` can raise `AttributeError` instead of the older duplicate-module hint; require the same cause on both builds.
 - **[Admission and schedule resets](conformance/admission.py) (GO-121).** On each `--memory` server, synchronize two submissions for the same logical second and repeat with the same retry name. Require HTTP 200 and 409 identifying one winner, one effect per winner, both attempts in the same session and the retry as latest. Advance and disable two schedules through the API. Revision uploads without clearing, with `clear_schedule` and with `clear_schedule_all` must preserve both cursors, reset only the selected cursor and reset both respectively, without replacing schedule IDs.
+
+**[Timezone changes](conformance/rezoning.py) (GO-128).** Allow up to five minutes for real timers. Compare `server --memory` publication with `scheduler --memory` watching a local directory, on both builds in parallel. After one admission at an even `Asia/Kathmandu` minute, change only one workflow's timezone to UTC, without clearing schedules. Its next admission must be one minute later; the unchanged control waits two. Check the new revision before either is due, stable schedule IDs, both clocks, the preceding admission, offsets and one marker per session. A missed reload window is not a match.
 
 ### Cancellation, dependencies and submission receipts
 
@@ -315,6 +321,16 @@ CI also runs [standby.py](conformance/standby.py) for both Go process failures. 
 ```sh
 python3 -B governance/conformance/standby.py digdag-go/build/digdag-go --pg-bin "$(pg_config --bindir)"
 ```
+
+### Two Go builds
+
+[GO-129](conformance/upgrade.py) requires two distinct trusted Go executables reporting `0.10.6-go`. Record their source commits and the printed SHA-256 digests. To reproduce the original pair, build `digdag-go/cmd/digdag` from `f4b55f43` (writer) and `c78b9cbd` (reader) in separate checkouts. CI compares the same writer with the candidate instead.
+
+```sh
+python3 -B governance/conformance/upgrade.py /path/to/writer /path/to/reader --pg-bin "$(pg_config --bindir)"
+```
+
+For both a fresh directory and a private PostgreSQL cluster, compare the reader's own restart with reopening the writer's history. Preserve the disabled timer, original and named attempts, parameters, task IDs and 409 targets. With the executor disabled, reading must not append history. A changed `eval.extended-syntax` must prevent startup with pending work. Reopen with the original settings: only the held task may run, once, including across a further restart. This checks these builds and records, not arbitrary upgrades, Java history, downgrades or recovery of precision already lost at write time.
 
 ### Focused Java checks
 

@@ -1,6 +1,6 @@
 # Go port roadmap
 
-What the [Go implementation](../digdag-go) does not do yet, as of GO-125. The [behavior contracts](README.md) define what a port must preserve; this page only tracks scope. A listing is not permission to start: follow the [change decisions](README.md#change-decisions).
+What the [Go implementation](../digdag-go) does not do yet, as of GO-129. The [behavior contracts](README.md) define what a port must preserve; this page only tracks scope. A listing is not permission to start: follow the [change decisions](README.md#change-decisions).
 
 - **Backlog:** Java implements it, so its observed behavior is the reference. In scope, not scheduled.
 - **Deferred:** Java has no implementation to follow. The approach below is a **guess**, kept so the idea is not lost. It needs a maintainer decision before any code.
@@ -187,6 +187,8 @@ Distinguish this from a **new deadline**: set `duration: '00:00:01'`, sleep two 
 **Migration boundaries (GO-117–121).** Run the [shutdown and catalog cases](README.md#prepared-acceptance-projects) and [operator and admission checks](README.md#operator-results-and-concurrent-submissions). Go interrupts rather than drains on SIGTERM. Preserve exact stored PostgreSQL integers separately from JavaScript rounding and keep result queries read-only. Compare Python failure content, not JVM stacks. Opt in to Java catalog text; JSON stays the default. Check concurrent ordinary and named starts and both schedule cursors across revision changes.
 
 **Project and automation checks (GO-122–125).** Use the [include case](README.md#prepared-acceptance-projects) for an unchanged multi-file project, not a single-file inventory match. Check [schedule cancellation, dependencies and receipts](README.md#cancellation-dependencies-and-submission-receipts). Go skips scheduled periods until an active attempt finishes, even after cancellation. Java-style submission receipts require `--format java`; default output and the Go-only retry preview stay separate.
+
+**Project and history reuse (GO-126–129).** Check [ordered task bodies](README.md#prepared-acceptance-projects) against plain mappings, including rejected replacements. Check [shared parameter types and timezone changes](README.md#operator-results-and-concurrent-submissions) through downstream writes and actual timer admissions. Verify [two Go builds](README.md#two-go-builds) on fresh directory and PostgreSQL histories. A shared version string or a single successful restart does not establish upgrade compatibility.
 
 ## Deferred
 

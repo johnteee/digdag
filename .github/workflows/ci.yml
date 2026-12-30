@@ -110,8 +110,10 @@ jobs:
         go_bin=digdag-go/build/digdag-go
         pg_bin="$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)"
         python3 -B governance/conformance/pg_results.py "$jar" "$go_bin" --pg-bin "$pg_bin"
+        python3 -B governance/conformance/parameters.py "$jar" "$go_bin" --pg-bin "$pg_bin" --redis-bin /usr/bin
         python3 -B governance/conformance/python_errors.py "$jar" "$go_bin"
         python3 -B governance/conformance/admission.py "$jar" "$go_bin"
+        python3 -B governance/conformance/rezoning.py "$jar" "$go_bin"
     - name: Compare cancellation at schedule boundaries, dependencies and submission receipts
       working-directory: .
       run: |
@@ -128,4 +130,17 @@ jobs:
         pg_bin="$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)"
         python3 -B governance/conformance/recovery.py digdag-go/build/digdag-go --pg-bin "$pg_bin"
         python3 -B governance/conformance/standby.py digdag-go/build/digdag-go --pg-bin "$pg_bin"
+    - name: Check out the pinned Go history writer
+      uses: actions/checkout@v4
+      with:
+        ref: f4b55f435c4842b8d68b06949d3eb87851370432
+        path: go-upgrade-writer
+        sparse-checkout: digdag-go
+        persist-credentials: false
+    - name: Reopen Go directory and PostgreSQL history across builds
+      working-directory: .
+      run: |
+        (cd go-upgrade-writer/digdag-go && go build -o build/writer ./cmd/digdag)
+        pg_bin="$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)"
+        python3 -B governance/conformance/upgrade.py go-upgrade-writer/digdag-go/build/writer digdag-go/build/digdag-go --pg-bin "$pg_bin"
 
