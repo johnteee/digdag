@@ -60,6 +60,31 @@ func TestCatalogFormat(t *testing.T) {
 	}
 }
 
+func TestRetryReceiptUsesAcceptedAttempt(t *testing.T) {
+	t.Chdir(project(t))
+	const source = `{"id":"1","sessionTime":"2016-01-01T08:00:00+08:00","workflow":{"id":"7"},"params":{"value":"old"}}`
+	const accepted = `{"id":"2","sessionId":"1","sessionUuid":"uuid","project":{"name":"demo"},"workflow":{"name":"job"},"sessionTime":"2016-01-01T08:00:00+08:00","retryAttemptName":"again","createdAt":"2016-01-02T01:00:00Z","params":{"value":"stored","extra":true}}`
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/attempts/1":
+			io.WriteString(w, source)
+		case "PUT /api/attempts":
+			io.WriteString(w, accepted)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer s.Close()
+	args := []string{"retry", "1", "--keep-revision", "--all", "--name", "again", "-p", "value=requested", "-e", s.URL, "--disable-version-check"}
+	out := localOutput(t, append(args, "--format", "java")...)
+	if !strings.Contains(out, "  session time: 2016-01-01 08:00:00 +0800\n  retry attempt name: again\n  params: {\"value\":\"stored\",\"extra\":true}\n") {
+		t.Fatal(out)
+	}
+	if plain := localOutput(t, args...); strings.Contains(plain, "params:") || strings.Contains(plain, "stored") {
+		t.Fatalf("default receipt exposed parameters: %s", plain)
+	}
+}
+
 func TestHistoryFormat(t *testing.T) {
 	t.Chdir(project(t))
 	const fields = `"sessionId":"1","sessionUuid":"uuid","project":{"name":"demo"},"workflow":{"name":"job"},"sessionTime":"2016-01-01T08:00:00+08:00","params":{"z":1,"a":"<"},"createdAt":"2016-01-02T01:00:00Z"`

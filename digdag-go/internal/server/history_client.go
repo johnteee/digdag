@@ -125,7 +125,7 @@ func (c client) javaHistory(out io.Writer, action, path string, args []string) e
 	return err
 }
 
-func printAttempt(out io.Writer, a *attemptInfo) error {
+func printAttemptHeader(out io.Writer, a *attemptInfo, heading string) error {
 	when, err := time.Parse(time.RFC3339, a.SessionTime)
 	if err != nil || a.Params == nil || a.ID == "" || a.SessionID == "" || a.CreatedAt.IsZero() {
 		return errors.New("invalid attempt response")
@@ -138,6 +138,15 @@ func printAttempt(out io.Writer, a *attemptInfo) error {
 	if a.RetryName != nil {
 		name = *a.RetryName
 	}
+	_, err = fmt.Fprintf(out, "%s  session id: %s\n  attempt id: %s\n  uuid: %s\n  project: %s\n  workflow: %s\n  session time: %s\n  retry attempt name: %s\n  params: %s\n  created at: %s\n",
+		heading, a.SessionID, a.ID, a.SessionUUID, a.Project.Name, a.Workflow.Name, when.Format(instantFormat), name, params, historyTime(&a.CreatedAt))
+	return err
+}
+
+func printAttempt(out io.Writer, a *attemptInfo) error {
+	if err := printAttemptHeader(out, a, ""); err != nil {
+		return err
+	}
 	status := "running"
 	switch {
 	case a.Success:
@@ -147,8 +156,8 @@ func printAttempt(out io.Writer, a *attemptInfo) error {
 	case a.Done:
 		status = "error"
 	}
-	_, err = fmt.Fprintf(out, "  session id: %s\n  attempt id: %s\n  uuid: %s\n  project: %s\n  workflow: %s\n  session time: %s\n  retry attempt name: %s\n  params: %s\n  created at: %s\n  finished at: %s\n  kill requested: %t\n  status: %s\n\n",
-		a.SessionID, a.ID, a.SessionUUID, a.Project.Name, a.Workflow.Name, when.Format(instantFormat), name, params, historyTime(&a.CreatedAt), historyTime(a.FinishedAt), a.CancelRequested, status)
+	_, err := fmt.Fprintf(out, "  finished at: %s\n  kill requested: %t\n  status: %s\n\n",
+		historyTime(a.FinishedAt), a.CancelRequested, status)
 	return err
 }
 

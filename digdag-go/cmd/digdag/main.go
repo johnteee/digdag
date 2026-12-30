@@ -71,13 +71,14 @@ Trusted users only; loopback listener, optional Basic authentication, no sandbox
   digdag-go reschedule (ID | PROJECT WORKFLOW) (--skip N | --skip-to INSTANT|now) [--run-at INSTANT] [-d]
   digdag-go backfill (ID | PROJECT WORKFLOW) --from "yyyy-MM-dd[ HH:mm:ss]" [--count N] [--name NAME] [-d]
   INSTANT: "yyyy-MM-dd HH:mm:ss +0000" or Unix seconds. -d, --dry-run: preview only.
-  digdag-go start PROJECT WORKFLOW --session TIME [--revision NAME] [--retry NAME] [--dry-run]
+  digdag-go start PROJECT WORKFLOW --session TIME [--revision NAME] [--retry NAME] [--dry-run] [--format java]
   digdag-go log ATTEMPT_ID [+TASK_PREFIX] [-v|--verbose] [-f|--follow]
   digdag-go kill ATTEMPT_ID   Request cancellation; check attempt and tasks for the outcome
-  digdag-go retry ATTEMPT_ID [--name NAME] [-d|--dry-run]
+  digdag-go retry ATTEMPT_ID [--name NAME] [-d|--dry-run | --format java]
       (--keep-revision | --latest-revision | --revision NAME)
       (--all | --resume | --resume-from +TASK)
     -d, --dry-run  Preview result reuse as JSON without starting an attempt (Go server only).
+    --format java  Include parameters in start and retry receipts and start previews.
   digdag-go projects [PROJECT] | revisions PROJECT [--name REVISION]
   digdag-go workflows [PROJECT [WORKFLOW] [--revision NAME]]
     Global projects and workflows: --name SUBSTRING, --count N, --last-id ID

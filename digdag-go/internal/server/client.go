@@ -244,7 +244,7 @@ func (c client) sessionTime(flow id, arg string) (time.Time, error) {
 	return res.Time.UTC(), nil
 }
 
-func (c client) submit(req request) error {
+func (o Command) submit(c client, req request) error {
 	data, err := json.Marshal(req)
 	if err != nil {
 		return err
@@ -255,6 +255,16 @@ func (c client) submit(req request) error {
 	}
 	if a.ID == "" || a.SessionID == "" {
 		return errors.New("submission outcome unknown: missing attempt or session id")
+	}
+	if o.Format == "java" {
+		if err := printAttemptHeader(os.Stdout, &a, "Started a session attempt:\n"); err != nil {
+			return fmt.Errorf("attempt %s submitted but receipt unavailable: %w", a.ID, err)
+		}
+		if _, err := fmt.Println(); err != nil {
+			return err
+		}
+		_, err := fmt.Fprintf(os.Stderr, "* Use `digdag-go session %s` to show session status.\n* Use `digdag-go task %s` and `digdag-go log %s` to show task status and logs.\n", a.SessionID, a.ID, a.ID)
+		return err
 	}
 	name := ""
 	if a.RetryName != nil {
@@ -282,10 +292,23 @@ func (o Command) start(c client, project, flow string, params *config.Object) er
 		req.RetryName = &o.Name
 	}
 	if o.DryRun {
+		if o.Format == "java" {
+			text, err := config.OperatorJSON(params)
+			if err != nil {
+				return err
+			}
+			// Java previews the request Instant, not a stored session with its workflow offset.
+			if _, err := fmt.Printf("Session attempt:\n  session id: (dry run)\n  attempt id: (dry run)\n  uuid: (dry run)\n  project: %s\n  workflow: %s\n  session time: %s\n  retry attempt name: %s\n  params: %s\n\n",
+				project, flow, historyTime(&t), o.Name, text); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(os.Stderr, "Session attempt is not started.")
+			return err
+		}
 		fmt.Printf("Session attempt (dry run):\n  project: %s\n  workflow: %s\n  session time: %s\n", project, flow, t.Format(time.RFC3339))
 		return nil
 	}
-	return c.submit(req)
+	return o.submit(c, req)
 }
 func (o Command) retry(c client, key string, params *config.Object) error {
 	var source attemptInfo
@@ -330,7 +353,7 @@ func (o Command) retry(c client, key string, params *config.Object) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(plan)
 	}
-	return c.submit(req)
+	return o.submit(c, req)
 }
 
 // secrets follows Secrets.clientMain: one request per key, confirmations on
@@ -509,7 +532,14 @@ func (o Command) listQuery(action string, args []string) (url.Values, error) {
 }
 
 func (o Command) Execute(action string, args []string, settings config.Settings) error {
-	if o.Format != "" && o.Format != "json" && o.Format != "java" {
+	if o.Format != "" && (action == "start" || action == "retry") {
+		if action == "retry" && o.DryRun {
+			return errors.New("retry --dry-run always prints JSON; omit --format")
+		}
+		if o.Format != "java" {
+			return errors.New("--format expects java for start and retry")
+		}
+	} else if o.Format != "" && o.Format != "json" && o.Format != "java" {
 		return errors.New("--format expects json or java")
 	}
 	var q url.Values
