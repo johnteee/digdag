@@ -705,6 +705,88 @@ def include_cases(build):
     include_server(build)
 
 
+def task_graph(rows):
+    names = {row['id']: row['fullName'] for row in rows}
+    return [(row['fullName'], names[row['parentId']] if row.get('parentId') is not None else None,
+             [names[i] for i in row['upstreams']]) for row in rows]
+
+
+def generated_retry(server):
+    # The independent task distinguishes --resume from --resume-from. Its
+    # effects have no ordering constraint relative to the generated tasks.
+    root = server.digdag.root
+    folder = project(root, 'generated', {
+        'generated.dig': """timezone: UTC
+_parallel: true
++other:
+  sh>: echo "$seed" >> "$outdir/other"
++branch:
+  if>: true
+  _do:
+    +save:
+      py>: jobs.save
+    +gate:
+      sh>: echo gate=$seed/$carried >> "$outdir/trace"; test -f "$outdir/ready"
+  _check:
+    sh>: echo check=$seed/$carried >> "$outdir/trace"
++after:
+  _after: [+other, +branch]
+  sh>: echo after=$seed/$carried >> "$outdir/trace"
+""",
+        'jobs.py': """import digdag
+from pathlib import Path
+
+def save(outdir, seed):
+    with (Path(outdir) / 'trace').open('a') as f:
+        print('save=' + seed, file=f)
+    digdag.env.store(carried=seed)
+""",
+    })
+    push(server, folder)
+    out = root / 'retry-effects'
+    out.mkdir()
+    original = server.attempt(folder.name, {'success': False, 'args': ['-p', 'seed=old', '-p',
+                                                                       'python=' + sys.executable]}, out, None)
+    source_rows = tasks(server, original)
+    flow = '+generated'
+    other, branch = flow + '+other', flow + '+branch'
+    sub = branch + '^sub'
+    graph = [(flow, None, []), (other, flow, []), (branch, flow, []), (flow + '+after', flow, [other, branch]),
+             (sub, branch, []), (sub + '+save', sub, []), (sub + '+gate', sub, [sub + '+save']),
+             (branch + '^check', branch, [sub])]
+    expect('failure graph', task_graph(source_rows), graph + [(flow + '^failure-alert', flow, [])])
+    expect('failed gate', [r['state'] for r in source_rows],
+           ['group_error', 'success', 'group_error', 'blocked', 'group_error', 'success', 'error', 'blocked', 'success'])
+    expect('original store', source_rows[5]['storeParams'], {'carried': 'old'})
+    trace, independent = ['save=old', 'gate=old/old'], ['old']
+    expect('failed writes', (out / 'trace').read_text().splitlines(), trace)
+    expect('independent write', (out / 'other').read_text().splitlines(), independent)
+    (out / 'ready').touch()
+    ids = [original['id']]
+    for name, flags in [('resume', ['--resume']), ('from', ['--resume-from', '+branch^sub+gate']), ('all', ['--all'])]:
+        case = dict(name=name, success=True, args=['--keep-revision', *flags, '-p', 'seed=new'])
+        attempt = server.attempt(folder.name, case, out, original)
+        ids.append(attempt['id'])
+        expect(name + ' session UUID', attempt['sessionUuid'], original['sessionUuid'])
+        rows = tasks(server, attempt)
+        expect(name + ' graph', task_graph(rows), graph)
+        expect(name + ' states', {r['state'] for r in rows}, {'success'})
+        value = 'new' if name == 'all' else 'old'
+        expect(name + ' store', rows[5]['storeParams'], {'carried': value})
+        if name == 'all':
+            trace.append('save=new')
+        if name != 'resume':
+            independent.append('new')
+        trace.extend(f'{task}=new/{value}' for task in ('gate', 'check', 'after'))
+        expect(name + ' writes', (out / 'trace').read_text().splitlines(), trace)
+        expect(name + ' independent writes', (out / 'other').read_text().splitlines(), independent)
+    path = 'attempts/' + original['id']
+    expect('attempt history', [a['id'] for a in server.api(path + '/retries')['attempts']], ids)
+    expect('original failure retained', server.api(path), original)
+    expect('original tasks retained', tasks(server, original), source_rows)
+    print('  PASS generated retry scopes, stored values, check, downstream effects and history', flush=True)
+
+
 def params_example(build):
     files = example_files(PARAMS)
     local = project(build.root, 'local', files)
@@ -743,9 +825,6 @@ def params_example(build):
         attempt = finished(server, start(server, folder, 'params', '-p', python))
         expect('params session', attempt['sessionTime'], stamp)
         rows = tasks(server, attempt)
-        names = {row['id']: row['fullName'] for row in rows}
-        graph = [(row['fullName'], names[row['parentId']] if row.get('parentId') is not None else None,
-                  [names[i] for i in row['upstreams']]) for row in rows]
         group = '+params+export_params_1'
         nested = group + '+export_overwrite'
         second = '+params+export_params_2'
@@ -753,7 +832,7 @@ def params_example(build):
         call = producer + '^sub+subtask0'
         child = call + '^sub'
         readers = [child + '+export_params_dependent' + n for n in ('1', '2')]
-        expect('params graph', graph, [
+        expect('params graph', task_graph(rows), [
             ('+params', None, []),
             ('+params+builtin', '+params', []),
             ('+params+simple', '+params', ['+params+builtin']),
@@ -859,7 +938,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('jar', type=Path)
     parser.add_argument('native', type=Path)
-    cases = ('local', 'publication', 'sessions', 'runtime', 'sla', 'shutdown', 'catalog', 'include', 'arrays', 'params')
+    cases = ('local', 'publication', 'sessions', 'runtime', 'sla', 'shutdown', 'catalog', 'include', 'arrays',
+             'params', 'generated-retry')
     parser.add_argument('--case', choices=cases, action='append')
     args = parser.parse_args()
     java, go = args.jar.resolve(strict=True), args.native.resolve(strict=True)
@@ -885,7 +965,7 @@ def main():
                     catalog_cases(server, clients)
             if 'local' in selected:
                 local_cases(runtime('local'))
-            if selected.intersection(('publication', 'sessions', 'runtime')):
+            if selected.intersection(('publication', 'sessions', 'runtime', 'generated-retry')):
                 build = runtime('server')
                 with serving(build, ['--memory'], '-Xlog-server.type=local',
                              f'-Xlog-server.local.path={build.root}/logs') as (server, _, _):
@@ -898,6 +978,8 @@ def main():
                         publication(server)
                     if 'runtime' in selected:
                         runtime_params(server)
+                    if 'generated-retry' in selected:
+                        generated_retry(server)
             if 'sla' in selected:
                 for host in ('localhost', HOST):
                     sla_cases(runtime('clock-' + host), host)
