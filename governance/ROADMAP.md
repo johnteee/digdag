@@ -1,6 +1,6 @@
 # Go port roadmap
 
-What the [Go implementation](../digdag-go) does not do yet, as of GO-129. The [behavior contracts](README.md) define what a port must preserve; this page only tracks scope. A listing is not permission to start: follow the [change decisions](README.md#change-decisions).
+What the [Go implementation](../digdag-go) does not do yet, as of GO-132. The [behavior contracts](README.md) define what a port must preserve; this page only tracks scope. A listing is not permission to start: follow the [change decisions](README.md#change-decisions).
 
 - **Backlog:** Java implements it, so its observed behavior is the reference. In scope, not scheduled.
 - **Deferred:** Java has no implementation to follow. The approach below is a **guess**, kept so the idea is not lost. It needs a maintainer decision before any code.
@@ -189,6 +189,8 @@ Distinguish this from a **new deadline**: set `duration: '00:00:01'`, sleep two 
 **Project and automation checks (GO-122–125).** Use the [include case](README.md#prepared-acceptance-projects) for an unchanged multi-file project, not a single-file inventory match. Check [schedule cancellation, dependencies and receipts](README.md#cancellation-dependencies-and-submission-receipts). Go skips scheduled periods until an active attempt finishes, even after cancellation. Java-style submission receipts require `--format java`; default output and the Go-only retry preview stay separate.
 
 **Project and history reuse (GO-126–129).** Check [ordered task bodies](README.md#prepared-acceptance-projects) against plain mappings, including rejected replacements. Check [shared parameter types and timezone changes](README.md#operator-results-and-concurrent-submissions) through downstream writes and actual timer admissions. Verify [two Go builds](README.md#two-go-builds) on fresh directory and PostgreSQL histories. A shared version string or a single successful restart does not establish upgrade compatibility.
+
+**Script projects and dependencies (GO-130–132).** Run the [params case](README.md#prepared-acceptance-projects) to check nested exports and a generated call after moving the published source. For `py>` and `rb>`, use a writable project root and a local `_workdir` where a real write fails. Compare relative reads and downstream values with a writable control. Check the extracted directory separately: both servers allow writes there. For `_background: 1`, require two workers to signal each other before either finishes and verify that the next task waits for both. With `0`, require sequential execution. Reject `"1"` and reject `1` under `_parallel: true` before dispatch.
 
 ## Deferred
 
