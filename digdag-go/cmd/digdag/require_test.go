@@ -74,7 +74,7 @@ func TestLocalRequireScopeAndResume(t *testing.T) {
 }
 
 func TestRequireNullOptions(t *testing.T) {
-	for _, key := range []string{"params", "rerun_on"} {
+	for _, key := range []string{"params", "rerun_on", "project_name", "retry_attempt_name"} {
 		t.Run(key, func(t *testing.T) {
 			t.Chdir(project(t))
 			write(t, "child.dig", "+emit: {sh>: 'echo ${typeof probe_value} >> trace'}\n")
@@ -94,6 +94,25 @@ func TestRequireNullOptionsCompat(t *testing.T) {
 	expectIssues(t, compatibility(t, true, "check", "--compat", "--target", "local"), "invalid require> rerun_on")
 }
 
+func TestRequireNullProjectCompat(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "child.dig", "+emit: {echo>: child}\n")
+	write(t, "parent.dig", "+dep: {require>: child, project_name: null}\n")
+	for _, target := range []string{"local", "server", "scheduler"} {
+		out := compatibility(t, false, "check", "--compat", "--target", target)
+		if strings.Contains(out, "REVIEW") {
+			t.Fatal(out)
+		}
+	}
+	write(t, "parent.dig", "+dep: {require>: child, project_name: null, project_id: 1}\n")
+	expectIssues(t, compatibility(t, false, "check", "--compat", "--target", "local"), "0 static issues")
+	expectIssues(t, compatibility(t, false, "check", "--compat", "--target", "server"), "REVIEW", "external project")
+	write(t, "parent.dig", "+dep: {require>: child, project_id: null, project_name: default}\n")
+	for _, target := range []string{"local", "server", "scheduler"} {
+		expectIssues(t, compatibility(t, true, "check", "--compat", "--target", target), "invalid require> project_id")
+	}
+}
+
 func TestDependencyErrorsCannotBeIgnored(t *testing.T) {
 	t.Chdir(project(t))
 	write(t, "child.dig", "+effect: {sh>: touch wrong}\n")
@@ -101,6 +120,9 @@ func TestDependencyErrorsCannotBeIgnored(t *testing.T) {
 		{"require>: missing", "Dependent workflow does not exist"},
 		{"require>: child.dig", "Dependent workflow does not exist"},
 		{"require>: child, project_name: other", "projectName: other"},
+		{"require>: child, project_name: 'null'", "projectName: null"},
+		{"require>: child, project_id: null", "project_id: expected an integer"},
+		{"require>: child, project_id: null, project_name: default", "project_id: expected an integer"},
 		{"require>: child, project_name: default, project_id: 1", "Both project_id and project_name"},
 		{"require>: child, session_time: 2016-01-01", "session_time"},
 		{"require>: child, params: [bad]", "params"},

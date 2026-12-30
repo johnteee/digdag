@@ -95,6 +95,31 @@ func TestRequireConflictNameAndFinalResult(t *testing.T) {
 	}
 }
 
+func TestRequireNullNamesSelectLatestByID(t *testing.T) {
+	t.Parallel()
+	f := startFixture(t)
+	child := f.push(t, "other", "one", "+run: {echo>: child}\n")
+	caller := packFiles(t, map[string]string{
+		"parent.dig": "+dep: {require>: job, project_id: 1, project_name: null, retry_attempt_name: null}\n",
+	})
+	decode[projectInfo](t, f.request("projects?project=caller&revision=one", caller), 200)
+	start := func(workflow id, retry string) attemptInfo {
+		t.Helper()
+		body := fmt.Sprintf(`{"workflowId":%q,"sessionTime":"2016-01-01T00:00:00Z","params":{}%s}`, workflow, retry)
+		a := decode[attemptInfo](t, f.request("attempts", []byte(body)), 200)
+		f.finished(t, a, true)
+		return a
+	}
+	start(child, "")
+	start(child, `,"retryAttemptName":"null"`)
+	latest := start(child, `,"retryAttemptName":"latest"`)
+	parent := start("2", `,"retryAttemptName":"parent-only"`)
+	p := f.taskRows(t, parent.ID)[1].StateParams.PollState
+	if p == nil || p.Kicked || p.SessionID != latest.SessionID.number() || p.AttemptID != latest.ID.number() || len(f.attempts(t)) != 4 {
+		t.Fatalf("expected the latest attempt in the selected project without a new child: %+v", p)
+	}
+}
+
 func TestRequireNullRerunReusesFailure(t *testing.T) {
 	t.Parallel()
 	f := startFixture(t)

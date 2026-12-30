@@ -463,24 +463,33 @@ func (s *scanner) require(t *Task, all *config.Object, f config.Field) {
 	if _, err := requireParams(all.Get("params")); err != nil {
 		s.problem(t.FullName, f, "invalid require> params")
 	}
-	local := t.Local
-	if local.Has("project_name") && local.Has("project_id") {
+	projectID, name := t.Local.Get("project_id"), t.Local.Get("project_name")
+	var id int64
+	dynamicID := dynamic(projectID)
+	if t.Local.Has("project_id") && !dynamicID {
+		var err error
+		id, err = integer(projectID, 32)
+		if err != nil {
+			s.problem(t.FullName, f, "invalid require> project_id")
+			return
+		}
+	}
+	if name != nil && projectID != nil {
 		s.problem(t.FullName, f, "require> conflicting project selectors")
 		return
 	}
 	target, _ := all.Get("_command").(string)
-	if dynamic(target) || dynamic(local.Get("project_id")) || dynamic(local.Get("project_name")) {
+	if dynamic(target) || dynamicID || dynamic(name) {
 		s.Review = append(s.Review, t.FullName+": dynamic require> target not inspected")
 		return
 	}
 	// Only the server has a project catalog. Even "default" or ID 1 need
 	// not identify the project being scanned on disk.
-	if s.target == "server" && (local.Has("project_id") || local.Has("project_name")) {
+	if s.target == "server" && (projectID != nil || name != nil) {
 		s.Review = append(s.Review, t.FullName+": require> external project not inspected; resolved on server")
 		return
 	}
-	id, err := integer(local.Get("project_id"), 32)
-	if local.Has("project_id") && (err != nil || id != 1) || local.Has("project_name") && local.Get("project_name") != "default" {
+	if projectID != nil && id != 1 || name != nil && name != "default" {
 		if s.target == "scheduler" {
 			s.problem(t.FullName, f, "require> external project unavailable to scheduler")
 		} else {

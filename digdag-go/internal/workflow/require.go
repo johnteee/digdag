@@ -63,11 +63,8 @@ func Require(all, local *config.Object) (Requirement, error) {
 	if err != nil {
 		return req, err
 	}
-	// Check presence in the task itself, but use the evaluated value. In
-	// particular a manual retry of the parent must not retry its children.
-	if local.Has("project_id") && local.Has("project_name") {
-		return req, errors.New("Both project_id and project_name can't be set")
-	}
+	// A task-local project_id overrides the required runtime ID, even
+	// when null. The two optional names treat null as absent.
 	if local.Has("project_id") {
 		n, err := integer(all.Get("project_id"), 32)
 		if err != nil {
@@ -75,13 +72,17 @@ func Require(all, local *config.Object) (Requirement, error) {
 		}
 		req.ProjectID = strconv.FormatInt(n, 10)
 	}
-	if local.Has("project_name") {
+	if local.Get("project_name") != nil {
+		if req.ProjectID != "" {
+			return req, errors.New("Both project_id and project_name can't be set")
+		}
 		req.ProjectName, _ = all.Get("project_name").(string)
 		if req.ProjectName == "" {
 			return req, errors.New("project_name requires a project name")
 		}
 	}
-	if local.Has("retry_attempt_name") {
+	// A manual retry of the parent must not retry its children.
+	if local.Get("retry_attempt_name") != nil {
 		req.RetryName, _ = all.Get("retry_attempt_name").(string)
 		if req.RetryName == "" || len(req.RetryName) > 255 {
 			return req, errors.New("invalid retry attempt name")
