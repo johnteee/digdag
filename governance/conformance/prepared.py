@@ -711,7 +711,7 @@ def task_graph(rows):
              [names[i] for i in row['upstreams']]) for row in rows]
 
 
-def generated_retry(server):
+def generated_failure(server):
     # The independent task distinguishes --resume from --resume-from. Its
     # effects have no ordering constraint relative to the generated tasks.
     root = server.digdag.root
@@ -747,7 +747,13 @@ def save(outdir, seed):
     out.mkdir()
     original = server.attempt(folder.name, {'success': False, 'args': ['-p', 'seed=old', '-p',
                                                                        'python=' + sys.executable]}, out, None)
-    source_rows = tasks(server, original)
+    return original, tasks(server, original), out
+
+
+def generated_retry(server, original, source_rows, out):
+    path = 'attempts/' + original['id']
+    expect('source attempt before retry', server.api(path), original)
+    expect('source tasks before retry', tasks(server, original), source_rows)
     flow = '+generated'
     other, branch = flow + '+other', flow + '+branch'
     sub = branch + '^sub'
@@ -765,9 +771,10 @@ def save(outdir, seed):
     ids = [original['id']]
     for name, flags in [('resume', ['--resume']), ('from', ['--resume-from', '+branch^sub+gate']), ('all', ['--all'])]:
         case = dict(name=name, success=True, args=['--keep-revision', *flags, '-p', 'seed=new'])
-        attempt = server.attempt(folder.name, case, out, original)
+        attempt = server.attempt(original['workflow']['name'], case, out, original)
         ids.append(attempt['id'])
         expect(name + ' session UUID', attempt['sessionUuid'], original['sessionUuid'])
+        expect(name + ' pinned workflow', attempt['workflow'], original['workflow'])
         rows = tasks(server, attempt)
         expect(name + ' graph', task_graph(rows), graph)
         expect(name + ' states', {r['state'] for r in rows}, {'success'})
@@ -780,7 +787,6 @@ def save(outdir, seed):
         trace.extend(f'{task}=new/{value}' for task in ('gate', 'check', 'after'))
         expect(name + ' writes', (out / 'trace').read_text().splitlines(), trace)
         expect(name + ' independent writes', (out / 'other').read_text().splitlines(), independent)
-    path = 'attempts/' + original['id']
     expect('attempt history', [a['id'] for a in server.api(path + '/retries')['attempts']], ids)
     expect('original failure retained', server.api(path), original)
     expect('original tasks retained', tasks(server, original), source_rows)
@@ -939,7 +945,7 @@ def main():
     parser.add_argument('jar', type=Path)
     parser.add_argument('native', type=Path)
     cases = ('local', 'publication', 'sessions', 'runtime', 'sla', 'shutdown', 'catalog', 'include', 'arrays',
-             'params', 'generated-retry')
+             'params', 'generated-retry', 'generated-restart')
     parser.add_argument('--case', choices=cases, action='append')
     args = parser.parse_args()
     java, go = args.jar.resolve(strict=True), args.native.resolve(strict=True)
@@ -979,7 +985,15 @@ def main():
                     if 'runtime' in selected:
                         runtime_params(server)
                     if 'generated-retry' in selected:
-                        generated_retry(server)
+                        generated_retry(server, *generated_failure(server))
+            if 'generated-restart' in selected:
+                build = runtime('generated-restart')
+                storage = ['--database', str(build.root / 'history')]
+                with serving(build, storage) as (server, _, _):
+                    failure = generated_failure(server)
+                with serving(build, storage) as (server, _, _):
+                    generated_retry(server, *failure)
+                print('  PASS generated retries after a clean --database restart', flush=True)
             if 'sla' in selected:
                 for host in ('localhost', HOST):
                     sla_cases(runtime('clock-' + host), host)
