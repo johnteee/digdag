@@ -63,9 +63,9 @@ def postgres(root, bin_dir):
 
 
 @contextlib.contextmanager
-def serving(build, storage, *flags, workers=8):
+def serving(build, storage, *flags, workers=8, command='server'):
     server = Server(build)  # New port and identity token for each incarnation.
-    args = ['server', *storage, '--bind', HOST, '--port', str(server.port),
+    args = [command, *storage, '--bind', HOST, '--port', str(server.port),
             '-H', 'X-Conformance=' + server.token, '--max-task-threads', str(workers), *flags]
     with (build.root / 'server.log').open('w') as log:
         start = time.monotonic()
@@ -93,13 +93,13 @@ def serving(build, storage, *flags, workers=8):
             stop(process)
 
 
-def wait_for(label, read, ready):
-    deadline = time.monotonic() + TIMEOUT
+def wait_for(label, read, ready, *, timeout=TIMEOUT, interval=0.02):
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = read()
         if ready(value):
             return value
-        time.sleep(0.02)
+        time.sleep(interval)
     raise TimeoutError(label)
 
 
