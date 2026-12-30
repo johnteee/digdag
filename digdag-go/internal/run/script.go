@@ -86,12 +86,15 @@ func (q *scheduler) runScript(ctx context.Context, operator, project, workdir st
 	}
 	// Keep paths relative to the task's working directory, with private
 	// input and output files for each invocation, including parallel retries.
-	dir, err := os.MkdirTemp(workdir, ".digdag-"+operator+"-")
+	dir, err := os.MkdirTemp(project, ".digdag-"+operator+"-")
 	if err != nil {
 		return taskResult{}, err
 	}
 	defer os.RemoveAll(dir)
-	base := filepath.Base(dir)
+	base, err := relativeScriptDir(project, workdir, dir)
+	if err != nil {
+		return taskResult{}, err
+	}
 	runner := "runner." + operator
 	argv = append(argv, filepath.Join(base, runner))
 	if params.Has("_command") {

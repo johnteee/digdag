@@ -585,12 +585,12 @@ func shellArgs(all *config.Object, runner string) ([]string, error) {
 	return argv, nil
 }
 
-// Keep the runner in the project, not in a possibly read-only _workdir.
+// Stage scripts in the project, not in a possibly read-only _workdir.
 // A local _workdir symlink can change how many ".." components we need.
-func shellRunner(project, workdir, dir string) (string, error) {
-	name := filepath.Join(filepath.Base(dir), "runner.sh")
+func relativeScriptDir(project, workdir, dir string) (string, error) {
+	base := filepath.Base(dir)
 	if project == workdir {
-		return name, nil
+		return base, nil
 	}
 	root, err := filepath.EvalSymlinks(project)
 	if err != nil {
@@ -600,7 +600,7 @@ func shellRunner(project, workdir, dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Rel(cwd, filepath.Join(root, name))
+	return filepath.Rel(cwd, filepath.Join(root, base))
 }
 
 // Secrets are resolved after logging and previews, into this script and the
@@ -646,11 +646,11 @@ func (q *scheduler) runShell(ctx context.Context, project, workdir string, all *
 		return err
 	}
 	defer os.RemoveAll(dir)
-	runner, err := shellRunner(project, workdir, dir)
+	base, err := relativeScriptDir(project, workdir, dir)
 	if err != nil {
 		return err
 	}
-	argv, err := shellArgs(all, runner)
+	argv, err := shellArgs(all, filepath.Join(base, "runner.sh"))
 	if err != nil {
 		return err
 	}
