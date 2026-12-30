@@ -308,7 +308,11 @@ func (s *scanner) action(t *Task, operator config.Field, scope *config.Object) {
 		}
 	}
 	all := config.Merge(scope, body.Without("_export").Without("_check").Without("_error"))
-	all.Set("_command", command)
+	// Only shorthand creates a command. With _type, an absent _command
+	// can inherit an operator default, while an explicit null masks it.
+	if operator.Key != "_type" {
+		all.Set("_command", command)
+	}
 	defaults := op
 	if op == "http_call" {
 		defaults = "http"

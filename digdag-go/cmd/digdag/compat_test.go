@@ -96,6 +96,38 @@ func TestCompatS3WaitSelection(t *testing.T) {
 	expectMissing(t, ".digdag")
 }
 
+func TestCompatGCSWaitSelection(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+inherited: {gcs_wait>: gs://fixture/PRIVATE, gcs: {object: other}}
++zero: {gcs_wait>: fixture/PRIVATE, object: 0}
++empty: {gcs_wait>: "", bucket: fixture, object: PRIVATE}
++defaultPath: {_type: gcs_wait, gcs: {_command: fixture/PRIVATE, bucket: ""}}
++known: {gcs_wait>: fixture/PRIVATE, bucket: fixture, object: '${PRIVATE}'}
++disabled: {_disable: true, gcs_wait>: fixture/PRIVATE, object: other}
+`)
+	const grant = "-Xconfig.gcs_wait.endpoint=https://127.0.0.1:8443"
+	for _, target := range []string{"server", "scheduler"} {
+		out := compatibility(t, true, "check", "--compat", "--target", target, grant)
+		expectIssues(t, out, "5 static issues, 0 review items", "job.dig:1 +job+inherited: gcs_wait> expects a path or bucket and object, not both",
+			"+job+zero: gcs_wait>", "+job+empty: gcs_wait>", "+job+defaultPath: gcs_wait>", "+job+known: gcs_wait>")
+	}
+	write(t, "job.dig", `+masked: {gcs_wait>: gs://fixture/PRIVATE, gcs: {object: other}, object: null}
++pair: {gcs_wait>: null, gcs: {bucket: fixture, object: 0}}
++explicit: {_type: gcs_wait, _command: null, gcs: {_command: fixture/PRIVATE}, bucket: fixture, object: 0}
++blank: {gcs_wait>: null, gcs: {_command: fixture/PRIVATE}, bucket: fixture, object: 0}
++partial: {gcs_wait>: null, bucket: fixture}
++dynamic: {gcs_wait>: '${PRIVATE}'}
++maybe: {gcs_wait>: fixture/PRIVATE, object: '${PRIVATE}'}
+`)
+	for _, target := range []string{"server", "scheduler"} {
+		out := compatibility(t, false, "c", "--compat", "--target", target, grant)
+		expectIssues(t, out, "0 static issues, 4 review items", "REVIEW +job+blank: gcs_wait> blank shorthand",
+			"REVIEW +job+partial: gcs_wait> incomplete object selection", "REVIEW +job+dynamic: gcs_wait>", "REVIEW +job+maybe: gcs_wait>")
+	}
+	expectIssues(t, compatibility(t, true, "check", "--compat", "--target", "local"), "requires a server project", "0 review items")
+	expectMissing(t, ".digdag")
+}
+
 func TestCompatBigQueryActions(t *testing.T) {
 	t.Chdir(project(t))
 	args := []string{"check", "--compat", "--target", "server", "-Xconfig.bq.endpoint=https://127.0.0.1:8443",

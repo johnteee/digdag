@@ -82,10 +82,29 @@ func CheckCompatibility(opts run.Options) error {
 				issue("invalid gcs settings")
 				break
 			}
+			get := func(key string) any {
+				if gcs != nil && !all.Has(key) {
+					return gcs.Get(key)
+				}
+				return all.Get(key)
+			}
 			for _, key := range []string{"endpoint", "credential", "timeout", "continue_on_timeout"} {
-				if all.Get(key) != nil || !all.Has(key) && gcs != nil && gcs.Get(key) != nil {
+				if get(key) != nil {
 					issue("unsupported " + key)
 				}
+			}
+			if target == "local" {
+				break
+			}
+			path, bucket, object := get("_command"), get("bucket"), get("object")
+			switch {
+			case all.Has("gcs_wait>") && path == nil && gcs != nil && gcs.Get("_command") != nil:
+				// Java removes a null shorthand command before filling defaults.
+				review("blank shorthand masks gcs._command in Go but not in Java")
+			case path == nil && (bucket == nil || object == nil):
+				review("incomplete object selection; check runtime parameters")
+			default:
+				inspectObjectSelection(path, bucket, object, "object", issue, review)
 			}
 		case "s3_wait":
 			if aws, err := all.Nested("aws"); err != nil {
@@ -100,7 +119,7 @@ func CheckCompatibility(opts run.Options) error {
 			if target == "local" {
 				break
 			}
-			inspectS3Selection(all, issue, review)
+			inspectObjectSelection(all.Get("_command"), all.Get("bucket"), all.Get("key"), "key", issue, review)
 			if raw, ok := all.Get("endpoint").(string); ok && !strings.Contains(raw, "${") {
 				if _, err := site.S3WaitTarget(raw); err != nil {
 					issue("endpoint requires HTTP on numeric loopback or the configured config.s3_wait.endpoint")
@@ -133,21 +152,20 @@ func CheckCompatibility(opts run.Options) error {
 	return nil
 }
 
-func inspectS3Selection(all *config.Object, issue, review func(string)) {
+func inspectObjectSelection(command, bucket, object any, field string, issue, review func(string)) {
 	// An expression may resolve to null. It cannot undo a conflict between
 	// the other two literal fields.
 	dynamic := false
-	supplied := func(key string) bool {
-		value := all.Get(key)
+	supplied := func(value any) bool {
 		if text, ok := value.(string); ok && strings.Contains(text, "${") {
 			dynamic = true
 			return false
 		}
 		return value != nil
 	}
-	path, bucket, key := supplied("_command"), supplied("bucket"), supplied("key")
-	if path && (bucket || key) {
-		issue("expects a path or bucket and key, not both")
+	hasPath, hasBucket, hasObject := supplied(command), supplied(bucket), supplied(object)
+	if hasPath && (hasBucket || hasObject) {
+		issue("expects a path or bucket and " + field + ", not both")
 	} else if dynamic {
 		review("dynamic object selection not inspected")
 	}
