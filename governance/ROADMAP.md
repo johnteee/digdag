@@ -50,7 +50,7 @@ In suggested order. Allowing remote HTTP operators does not authorize other netw
 
 **Loopback `s3_wait>` metadata (GO-58).** Compare the [downstream object](../digdag-docs/src/operators/s3_wait.md#output-parameters), not just a successful HEAD. Repeated headers use the last value, valid `x-amz-mp-parts-count` values are signed 32-bit numbers, and `x-amz-restore` and `x-amz-expiration` are not raw metadata. Java preserves wire spelling (Moto returned `content-type` and `Accept-Ranges` together); Go uses canonical HTTP names and lowercase AWS and user keys. This does not enable remote S3.
 
-**Decision needed: malformed part counts.** With `x-amz-mp-parts-count: abc` or `2147483648` and `timeout: 8s`, Java was still in `retry_waiting` after 14 seconds. Go keeps returning the original string to the next task. Decide whether to retain that behavior, retry like Java, or fail the task (blocking the next task and triggering the failure alert).
+**[Decision for Go: malformed part counts](README.md#inv-param-001-parameter-visibility).** Keep a malformed or out-of-range `x-amz-mp-parts-count` as a string for the next task rather than retrying a successful HEAD as Java does.
 
 **Loopback `s3_wait>` timeouts (GO-59).** [Java](../digdag-standards/src/main/java/io/digdag/standards/operator/state/PollingWaiter.java#L105) checks elapsed milliseconds after HEAD. Omitted or null timeouts have no deadline. `0s` expires on either 200 or 404; `continue_on_timeout` clears `s3.last_object` on success. Signed components such as `1h+2s` fail before HEAD. Java detects millisecond overflow after HEAD if the duration fits in seconds; Go rejects it before HEAD. Local `wait>` and other Go timers still require a duration that fits in nanoseconds.
 

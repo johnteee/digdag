@@ -459,7 +459,7 @@ func objectMetadata(resp *http.Response) *config.Object {
 			if count, err := strconv.ParseInt(value, 10, 32); err == nil {
 				meta.Set("x-amz-mp-parts-count", count)
 			} else {
-				// Preserve the original Go value pending a retry policy decision.
+				// A malformed part count is not a reason to repeat a successful HEAD.
 				meta.Set("x-amz-mp-parts-count", value)
 			}
 		case "X-Amz-Request-Charged":

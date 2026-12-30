@@ -180,7 +180,12 @@ func TestS3WaitObjectSelection(t *testing.T) {
 }
 
 func TestS3WaitObjectMetadata(t *testing.T) {
+	var heads atomic.Int32
 	objects := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodHead {
+			t.Errorf("unexpected method: %s", r.Method)
+		}
+		heads.Add(1)
 		h := w.Header()
 		h.Set("Content-Length", "9")
 		h.Set("Content-MD5", "abc")
@@ -211,11 +216,25 @@ func TestS3WaitObjectMetadata(t *testing.T) {
 	for key, value := range map[string]string{"access_key_id": "synthetic", "secret_access_key": "synthetic", "endpoint": objects.URL} {
 		decode[struct{}](t, f.request("projects/1/secrets/aws.s3."+key, []byte(fmt.Sprintf(`{"value":%q}`, value))), 200)
 	}
-	for i, parts := range []string{"003", "+3"} {
-		body := fmt.Sprintf(`{"workflowId":"1","sessionTime":"2016-01-01T00:00:0%dZ","params":{"dir":%q,"parts":%q}}`, i, dir, parts)
+	for i, tc := range []struct {
+		parts string
+		want  any
+	}{
+		{"003", 3.0},
+		{"+3", 3.0},
+		{"-2147483648", -2147483648.0},
+		{"2147483647", 2147483647.0},
+		{"abc", "abc"},
+		{"2147483648", "2147483648"},
+		{"-2147483649", "-2147483649"},
+	} {
+		body := fmt.Sprintf(`{"workflowId":"1","sessionTime":"2016-01-01T00:00:%02dZ","params":{"dir":%q,"parts":%q}}`, i, dir, tc.parts)
 		a := decode[attemptInfo](t, f.request("attempts", []byte(body)), 200)
 		f.finished(t, a, true)
-		data, err := os.ReadFile(filepath.Join(dir, parts))
+		if n := heads.Swap(0); n != 1 {
+			t.Fatalf("part count %q: got %d requests, want one HEAD", tc.parts, n)
+		}
+		data, err := os.ReadFile(filepath.Join(dir, tc.parts))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -224,13 +243,13 @@ func TestS3WaitObjectMetadata(t *testing.T) {
 			"metadata": {
 				"Accept-Ranges": "bytes", "Access-Control-Allow-Origin": "*",
 				"Content-Language": "en", "Content-Length": 9.0, "Content-MD5": "abc",
-				"Content-Range": "bytes 0-8/9", "x-amz-mp-parts-count": 3.0,
+				"Content-Range": "bytes 0-8/9", "x-amz-mp-parts-count": tc.want,
 				"x-amz-request-charged": "requester", "x-amz-tagging-count": "012", "x-amz-version-id": "v2",
 			},
 			"user_metadata": {"label": "second"},
 		}
 		if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
-			t.Fatalf("downstream metadata: %s (%v)", data, err)
+			t.Fatalf("part count %q: downstream metadata: %s (%v)", tc.parts, data, err)
 		}
 	}
 }
