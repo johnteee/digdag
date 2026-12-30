@@ -95,6 +95,29 @@ func TestRequireConflictNameAndFinalResult(t *testing.T) {
 	}
 }
 
+func TestRequireNullRerunReusesFailure(t *testing.T) {
+	t.Parallel()
+	f := startFixture(t)
+	child := f.push(t, "child", "one", "+stop: {fail>: original}\n")
+	parent := f.push(t, "parent", "one", `+dep: {require>: job, project_name: child, rerun_on: null}
++after: {echo>: unreachable}
+`)
+	start := func(workflow id) attemptInfo {
+		body := fmt.Sprintf(`{"workflowId":%q,"sessionTime":"2016-01-01T00:00:00Z","params":{}}`, workflow)
+		a := decode[attemptInfo](t, f.request("attempts", []byte(body)), 200)
+		f.finished(t, a, false)
+		return a
+	}
+	failed := start(child)
+	caller := start(parent)
+	rows := f.taskRows(t, caller.ID)
+	p := rows[1].StateParams.PollState
+	if p == nil || p.Kicked || p.AttemptID != failed.ID.number() || p.SessionID != failed.SessionID.number() ||
+		p.Finished == nil || *p.Finished || rows[1].State != "error" || rows[2].State != "blocked" || len(f.attempts(t)) != 2 {
+		t.Fatalf("expected the original child failure without another attempt: %+v", rows)
+	}
+}
+
 func TestRequireRerunAndCrashBoundaries(t *testing.T) {
 	t.Parallel()
 	settings := directorySettings(t)

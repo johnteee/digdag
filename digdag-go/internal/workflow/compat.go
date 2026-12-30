@@ -450,15 +450,17 @@ func (s *scanner) follow(t *Task, all, scope *config.Object, f config.Field) {
 }
 
 func (s *scanner) require(t *Task, all *config.Object, f config.Field) {
-	if v := all.Get("rerun_on"); all.Has("rerun_on") && !dynamic(v) && v != "none" && v != "all" && v != "failed" {
-		s.problem(t.FullName, f, "invalid require> rerun_on")
+	if v := all.Get("rerun_on"); !dynamic(v) {
+		if _, err := requireRerunOn(v); err != nil {
+			s.problem(t.FullName, f, "invalid require> rerun_on")
+		}
 	}
 	if v := all.Get("ignore_failure"); v != nil && !dynamic(v) {
 		if _, err := config.Boolean(v); err != nil {
 			s.problem(t.FullName, f, "invalid require> ignore_failure")
 		}
 	}
-	if p, err := all.Nested("params"); err != nil || p != nil && ValidateAttemptParams(p) != nil {
+	if _, err := requireParams(all.Get("params")); err != nil {
 		s.problem(t.FullName, f, "invalid require> params")
 	}
 	local := t.Local

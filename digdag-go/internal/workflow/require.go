@@ -20,6 +20,29 @@ type Requirement struct {
 	IgnoreFailure                               bool
 }
 
+// For these two require> options, an explicit null selects the default.
+func requireRerunOn(value any) (string, error) {
+	switch value {
+	case nil:
+		return "none", nil
+	case "none", "failed", "all":
+		return value.(string), nil
+	default:
+		return "", errors.New("invalid rerun_on option: expected none, failed or all")
+	}
+}
+
+func requireParams(value any) (*config.Object, error) {
+	if value == nil {
+		return nil, nil
+	}
+	params, ok := value.(*config.Object)
+	if !ok {
+		return nil, errors.New("params must be a mapping")
+	}
+	return params, ValidateAttemptParams(params)
+}
+
 func Require(all, local *config.Object) (Requirement, error) {
 	var req Requirement
 	req.Workflow, _ = all.Get("_command").(string)
@@ -36,13 +59,9 @@ func Require(all, local *config.Object) (Requirement, error) {
 	if err != nil {
 		return req, fmt.Errorf("ignore_failure: %w", err)
 	}
-	if all.Has("rerun_on") {
-		switch all.Get("rerun_on") {
-		case "none", "failed", "all":
-			req.RerunOn = all.Get("rerun_on").(string)
-		default:
-			return req, errors.New("invalid rerun_on option: expected none, failed or all")
-		}
+	req.RerunOn, err = requireRerunOn(all.Get("rerun_on"))
+	if err != nil {
+		return req, err
 	}
 	// Check presence in the task itself, but use the evaluated value. In
 	// particular a manual retry of the parent must not retry its children.
@@ -68,14 +87,14 @@ func Require(all, local *config.Object) (Requirement, error) {
 			return req, errors.New("invalid retry attempt name")
 		}
 	}
-	req.Params, err = all.Nested("params")
+	req.Params, err = requireParams(all.Get("params"))
 	if err != nil {
 		return req, err
 	}
 	if req.Params == nil {
 		req.Params = &config.Object{}
 	}
-	return req, ValidateAttemptParams(req.Params)
+	return req, nil
 }
 
 // Wait returns the duration and, for nonblocking waits, the polling interval.

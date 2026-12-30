@@ -73,6 +73,27 @@ func TestLocalRequireScopeAndResume(t *testing.T) {
 	expectFile(t, "trace", trace+trace)
 }
 
+func TestRequireNullOptions(t *testing.T) {
+	for _, key := range []string{"params", "rerun_on"} {
+		t.Run(key, func(t *testing.T) {
+			t.Chdir(project(t))
+			write(t, "child.dig", "+emit: {sh>: 'echo ${typeof probe_value} >> trace'}\n")
+			write(t, "parent.dig", "+dep: {require>: child, "+key+": null}\n+after: {sh>: echo after >> trace}\n")
+			invoke(t, "", "parent", "-t", "2016-01-01")
+			expectFile(t, "trace", "undefined\nafter\n")
+		})
+	}
+}
+
+func TestRequireNullOptionsCompat(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "child.dig", "+emit: {sh>: echo child}\n")
+	write(t, "parent.dig", "+params: {require>: child, params: null}\n+rerun: {require>: child, rerun_on: null}\n")
+	expectIssues(t, compatibility(t, false, "check", "--compat", "--target", "local"), "0 static issues")
+	write(t, "parent.dig", "+dep: {require>: child, rerun_on: 'null'}\n")
+	expectIssues(t, compatibility(t, true, "check", "--compat", "--target", "local"), "invalid require> rerun_on")
+}
+
 func TestDependencyErrorsCannotBeIgnored(t *testing.T) {
 	t.Chdir(project(t))
 	write(t, "child.dig", "+effect: {sh>: touch wrong}\n")
