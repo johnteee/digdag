@@ -53,13 +53,14 @@ Trusted users only; loopback listener, optional Basic authentication, no sandbox
   Server-only operators: s3_wait>, gcs_wait>, bq>, bq_load>, bq_extract> and bq_ddl>.
     Project credentials and authorized endpoints required; load, extract and DDL require separate grants.
   digdag-go version  Show client and server versions without a compatibility check
-  digdag-go server (--memory | -o DIR | -c FILE) [-O DIR] [-A DIR] [--bind 127.0.0.1] [--port 65432] [--disable-scheduler] [--disable-local-agent] [--disable-executor-loop]
+  digdag-go server (--memory | -o DIR | --sqlite DIR | -c FILE) [-O DIR] [-A DIR] [--bind 127.0.0.1] [--port 65432] [--disable-scheduler] [--disable-local-agent] [--disable-executor-loop]
   digdag-go scheduler [--project DIR] [server options] [-P FILE] [-p KEY=VALUE]
     Alias: sched. Watch and run project "default" in place. Memory by default; no uploads.
     --disable-scheduler stops timers, not reload, manual starts or recovery.
     --disable-local-agent queues tasks without running operators. --disable-executor-loop admits attempts without dispatching tasks.
   -o, --database DIR  Dedicated Go history directory (not H2)
-  -c, --config FILE   Server properties; database.type=postgresql needs a dedicated Go database
+  --sqlite DIR        Dedicated Go SQLite history directory (digdag-go.sqlite)
+  -c, --config FILE   Server properties; database.type=sqlite with database.path=DIR or a dedicated PostgreSQL database
   digdag-go push PROJECT [--project DIR] [-r REVISION] [--schedule-from INSTANT] [--copy-outgoing-symlinks]
   digdag-go upload ARCHIVE PROJECT [-r REVISION]
   digdag-go download PROJECT [-r REVISION] [-o DIR]  Extract to a new or empty directory

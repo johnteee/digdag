@@ -444,6 +444,21 @@ func TestCompatRemoteCommandExecutors(t *testing.T) {
 	expectMissing(t, "wrong")
 }
 
+func TestCompatSQLiteSettings(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", "+ok: {echo>: ok}\n")
+	write(t, "site", "database.type=sqlite\ndatabase.path=PRIVATE\ndatabase.migrate=false\n")
+	for _, target := range []string{"server", "scheduler"} {
+		args := []string{"check", "--compat", "--target", target, "-Xdatabase.type=sqlite"}
+		// An explicit properties file wins over -X, even for invalid lower-layer values.
+		expectIssues(t, compatibility(t, false, append(args, "-c", "site", "-Xdatabase.path=", "-Xdatabase.migrate=PRIVATE")...), "0 static issues")
+		expectIssues(t, compatibility(t, true, append(args, "-Xdatabase.path=")...), "database.path")
+		expectIssues(t, compatibility(t, true, append(args, "-c", "site", "-Xdatabase.password=PRIVATE")...), "SQLite accepts only")
+		expectIssues(t, compatibility(t, true, append(args, "-Xdatabase.path=PRIVATE", "-Xdatabase.migrate=PRIVATE")...), "database.migrate")
+	}
+	expectMissing(t, "PRIVATE")
+}
+
 func TestCompatDeploymentSettings(t *testing.T) {
 	t.Chdir(project(t))
 	write(t, "job.dig", "+value: {param_get>: null, k: PRIVATE}\n")

@@ -345,18 +345,20 @@ def crash(build, storage, flows, expected, trace, barrier):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=Path, help='Java reference .jar or Go executable')
-    parser.add_argument('--pg-bin', type=Path, help='Go only: initdb, pg_ctl and psql directory')
+    store = parser.add_mutually_exclusive_group()
+    store.add_argument('--pg-bin', type=Path, help='Go only: initdb, pg_ctl and psql directory')
+    store.add_argument('--sqlite', action='store_true', help='Go only: use a fresh SQLite directory')
     parser.add_argument('--checkpoints', type=int, nargs='+', help='Go only: cumulative completed load attempts')
     parser.add_argument('--pause', type=int, default=0, help='Go only: seconds between bursts of 32 submissions')
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     java = binary.suffix == '.jar'
-    if java and (args.pg_bin or args.checkpoints or args.pause):
+    if java and (args.pg_bin or args.sqlite or args.checkpoints or args.pause):
         parser.error('Java runs only the portable --database control')
     points = args.checkpoints or [8, 104]
     if points[0] < 1 or points != sorted(set(points)) or args.pause < 0:
         parser.error('expected increasing positive checkpoints and a nonnegative pause')
-    backend = 'H2' if java else 'PostgreSQL' if args.pg_bin else 'directory'
+    backend = 'H2' if java else 'PostgreSQL' if args.pg_bin else 'SQLite' if args.sqlite else 'directory'
     print(f'{binary} | server {backend} | UTC {SESSION}', flush=True)
     with tempfile.TemporaryDirectory(prefix='digdag-replay-', dir='/tmp') as tmp, contextlib.ExitStack() as stack:
         root = Path(tmp)
@@ -364,6 +366,15 @@ def main():
         history = root / 'history'
         if args.pg_bin:
             storage, footprint = stack.enter_context(postgres(root, args.pg_bin.resolve(strict=True)))
+        elif args.sqlite:
+            import sqlite3
+            storage = ['--sqlite', str(history)]
+
+            def footprint():
+                path = history / 'digdag-go.sqlite'
+                with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+                    position, = db.execute('SELECT position FROM digdag_go_head WHERE version=1').fetchone()
+                return path.stat().st_size, position
         else:
             storage = ['--database', str(history)]
 

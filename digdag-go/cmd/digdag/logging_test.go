@@ -41,6 +41,7 @@ func TestProcessLogProtectsCommandInputs(t *testing.T) {
 	write(t, "job.dig", "+work: {sh>: touch wrong}\n")
 	for _, args := range []string{
 		"run job -c cfg -L cfg", "server -o history -L history", "server -o history/db -L history",
+		"server --sqlite history -L history", "server --sqlite history/db -L history",
 		"scheduler --project . -L out", "run job -o state -L state", "run job -O tasks -L tasks",
 		"server -m -A access -L access", "server -m -Xserver.runtime-info.path=out -L out",
 	} {

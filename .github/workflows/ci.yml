@@ -127,6 +127,7 @@ jobs:
       run: |
         python3 -B governance/conformance/recovery.py pkg/digdag-0.10.6-SNAPSHOT.jar
         python3 -B governance/conformance/recovery.py digdag-go/build/digdag-go
+        python3 -B governance/conformance/recovery.py digdag-go/build/digdag-go --sqlite
         pg_bin="$(ls -d /usr/lib/postgresql/*/bin | tail -n 1)"
         python3 -B governance/conformance/recovery.py digdag-go/build/digdag-go --pg-bin "$pg_bin"
         python3 -B governance/conformance/standby.py digdag-go/build/digdag-go --pg-bin "$pg_bin"

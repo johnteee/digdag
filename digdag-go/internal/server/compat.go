@@ -352,10 +352,14 @@ func checkServices(site config.Settings, issue func(string)) {
 			if db["database"] != "" && db["database"] == site.ParamServer["database"] {
 				issue("server: database and param_server must use separate databases")
 			}
+		case "sqlite":
+			if err := sqliteSettings(db); err != nil {
+				issue("server: " + err.Error())
+			}
 		case "", "memory":
 			for key := range db {
 				if key != "type" {
-					issue("server: database settings require database.type=postgresql")
+					issue("server: database settings require database.type=postgresql or sqlite")
 					break
 				}
 			}

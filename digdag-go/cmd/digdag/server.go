@@ -90,7 +90,7 @@ func (in *remoteOptions) settings(mode string) (config.Settings, error) {
 
 func (in *remoteOptions) remote(action string, args []string) (err error) {
 	opts := server.Command{ProjectDir: "."}
-	var bind, port, database string
+	var bind, port, database, sqlite string
 	var memory, disableScheduler, disableLocalAgent, disableExecutor bool
 	flags := map[string]*bool{}
 	values := map[string]*string{"-c": &in.ConfigPath, "--config": &in.ConfigPath}
@@ -98,6 +98,7 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 	if serving {
 		flags["--memory"], flags["-m"] = &memory, &memory
 		values["--database"], values["-o"] = &database, &database
+		values["--sqlite"] = &sqlite
 		values["--task-log"], values["-O"] = &in.TaskLog, &in.TaskLog
 		values["--access-log"], values["-A"] = &in.AccessLog, &in.AccessLog
 		flags["--disable-scheduler"] = &disableScheduler
@@ -240,11 +241,11 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 		if action == "scheduler" && len(positional) != 0 {
 			return errors.New("scheduler takes no positional arguments; use --project DIR")
 		}
-		if action == "server" && (len(positional) != 0 || !memory && database == "" && in.ConfigPath == "") {
-			return errors.New("server requires --memory, --database DIR or --config FILE and no positional arguments")
+		if action == "server" && (len(positional) != 0 || !memory && database == "" && sqlite == "" && in.ConfigPath == "") {
+			return errors.New("server requires --memory, --database DIR, --sqlite DIR or --config FILE and no positional arguments")
 		}
-		if memory && database != "" {
-			return errors.New("cannot combine --memory and --database")
+		if memory && database != "" || sqlite != "" && (memory || database != "") {
+			return errors.New("cannot combine --memory, --database and --sqlite")
 		}
 		mode = action
 	}
@@ -261,6 +262,15 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 		return err
 	}
 	if serving {
+		if sqlite != "" {
+			if _, set := settings.Database["path"]; set || settings.Database["type"] != "" {
+				return errors.New("--sqlite conflicts with database.type or database.path")
+			}
+			if settings.Database == nil {
+				settings.Database = make(map[string]string)
+			}
+			settings.Database["type"], settings.Database["path"] = "sqlite", sqlite
+		}
 		kind := settings.Database["type"]
 		if memory && kind != "" && kind != "memory" || database != "" && kind != "" {
 			return errors.New("database.type conflicts with the selected server storage")
@@ -268,7 +278,7 @@ func (in *remoteOptions) remote(action string, args []string) (err error) {
 		if action == "scheduler" {
 			settings.Scheduler.Dir = opts.ProjectDir
 		} else if !memory && database == "" && kind == "" {
-			return errors.New("set database.type or select --memory or --database DIR")
+			return errors.New("set database.type or select --memory, --database DIR or --sqlite DIR")
 		}
 		settings.DatabaseDir = database
 		if bind != "" {
