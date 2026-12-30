@@ -239,11 +239,11 @@ func bqDDLMetadata(o *config.Object, body map[string]any, table bool) error {
 			}
 			ms = n * 1000
 		} else {
-			t, err := parseISOTime(s, workflowTime)
-			if err != nil || t.local {
+			t, err := schedule.ParseISOTime(s, schedule.WorkflowTime)
+			if err != nil || t.Local {
 				return errors.New("expiration_time requires epoch seconds or an explicit offset")
 			}
-			ms = t.clock.UnixMilli()
+			ms = t.Clock.UnixMilli()
 		}
 		body["expirationTime"] = strconv.FormatInt(ms, 10)
 	}

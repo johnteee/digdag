@@ -546,7 +546,7 @@ func (s *server) truncateTime(r *http.Request) (any, error) {
 	if !q.Has("session_time") {
 		return nil, errors.New("session_time= is required")
 	}
-	input, err := parseISOTime(q.Get("session_time"), workflowTime)
+	input, err := schedule.ParseISOTime(q.Get("session_time"), schedule.WorkflowTime)
 	if err != nil {
 		return nil, &apiError{Status: 404}
 	}
@@ -554,7 +554,7 @@ func (s *server) truncateTime(r *http.Request) (any, error) {
 	if d == nil {
 		return nil, missing("workflow id=" + r.PathValue("id"))
 	}
-	t := input.in(d.flow.Location)
+	t := input.In(d.flow.Location)
 	switch mode {
 	case "hour":
 		t = truncateWall(t, t.Hour())

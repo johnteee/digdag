@@ -4,6 +4,8 @@ import (
 	"errors"
 	"net/http"
 	"time"
+
+	"github.com/treasure-data/digdag/digdag-go/internal/schedule"
 )
 
 // Session timestamps keep their workflow offset, including +00:00. Run and
@@ -119,11 +121,11 @@ func (s *server) enable(r *http.Request) (any, error) {
 	if req.SkipSchedule {
 		at := time.Now()
 		if req.NextTime != nil {
-			input, err := parseISOTime(*req.NextTime, workflowTime)
+			input, err := schedule.ParseISOTime(*req.NextTime, schedule.WorkflowTime)
 			if err != nil {
 				return nil, err
 			}
-			at = input.in(row.def.flow.Location)
+			at = input.In(row.def.flow.Location)
 		}
 		if err := row.advance(at, 0, nil); err != nil {
 			return nil, err
@@ -149,10 +151,10 @@ func (s *server) skip(r *http.Request) (any, error) {
 	if req.DryRun == nil || req.NextTime == nil && (req.Count == nil || req.FromTime.IsZero()) {
 		return nil, errors.New("dryRun and either nextTime or (fromTime and count) are required")
 	}
-	var input localOrInstant
+	var input schedule.LocalOrInstant
 	if req.NextTime != nil {
 		var err error
-		input, err = parseISOTime(*req.NextTime, workflowTime)
+		input, err = schedule.ParseISOTime(*req.NextTime, schedule.WorkflowTime)
 		if err != nil {
 			return nil, err
 		}
@@ -166,7 +168,7 @@ func (s *server) skip(r *http.Request) (any, error) {
 	var at time.Time
 	var count int
 	if req.NextTime != nil {
-		at = input.in(row.def.flow.Location)
+		at = input.In(row.def.flow.Location)
 	} else {
 		at, count = *req.FromTime.Time, *req.Count
 	}

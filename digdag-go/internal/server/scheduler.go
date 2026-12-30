@@ -28,11 +28,11 @@ func publicationOptions(q url.Values) (publication, error) {
 		case "project", "revision":
 		case "schedule_from":
 			if values[0] != "" {
-				t, err := parseISOTime(values[0], uploadInstant)
+				t, err := schedule.ParseISOTime(values[0], schedule.UploadInstant)
 				if err != nil {
 					return p, errors.New("invalid schedule_from: expected an ISO instant")
 				}
-				p.from = t.clock
+				p.from = t.Clock
 			}
 		case "clear_schedule":
 			p.clear = make(map[string]bool, len(values))
