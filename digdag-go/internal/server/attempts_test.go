@@ -198,6 +198,49 @@ func TestConcurrentAdmissionAndHistory(t *testing.T) {
 	}
 }
 
+func TestResumeChecksNewChildrenOfGeneratedGroup(t *testing.T) {
+	t.Parallel()
+	f := startFixture(t)
+	out := filepath.Join(t.TempDir(), "trace")
+	const flow = `+branch:
+  if>: true
+  _do:
+    +prep:
+      +save: {sh>: 'printf S >> "$out"'}
+    +gate: {sh>: 'printf G >> "$out"; test -f "$out.ready"'}
+  _check: {sh>: 'printf C >> "$out"'}
++after: {sh>: 'printf A >> "$out"'}
+`
+	submit := func(w id, extra string) attemptInfo {
+		t.Helper()
+		body := fmt.Sprintf(`{"workflowId":%q,"sessionTime":"2016-01-01T00:00:00Z","params":{"out":%q}%s}`, w, out, extra)
+		return decode[attemptInfo](t, f.request("attempts", []byte(body)), 200)
+	}
+	first := submit(f.push(t, "demo", "one", flow), "")
+	f.finished(t, first, false)
+	checkEffects(t, out, "SG")
+
+	// The original gate can now pass. Only the new child can stop it.
+	if err := os.WriteFile(out+".ready", nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Replace(flow, "    +gate:", `      +extra: {sh>: 'printf X >> "$out"; exit 23'}
+    +gate:`, 1)
+	retry := fmt.Sprintf(`,"retryAttemptName":"again","resume":{"mode":"failed","attemptId":%q}`, first.ID)
+	next := submit(f.push(t, "demo", "two", changed), retry)
+	f.finished(t, next, false)
+	checkEffects(t, out, "SGX")
+	states := make(map[string]string)
+	for _, row := range f.taskRows(t, next.ID) {
+		states[row.FullName] = row.State
+	}
+	const sub = "+job+branch^sub"
+	if states[sub+"+prep+save"] != "success" || states[sub+"+prep+extra"] != "error" || states[sub+"+prep"] != "group_error" ||
+		states[sub+"+gate"] != "blocked" || states["+job+branch^check"] != "blocked" || states["+job+after"] != "blocked" {
+		t.Fatalf("new child failure did not block downstream work: %v", states)
+	}
+}
+
 func TestResumeFromUsesOriginalGraph(t *testing.T) {
 	dir := t.TempDir()
 	f := startFixture(t)
