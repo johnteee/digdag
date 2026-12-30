@@ -96,6 +96,29 @@ func TestCompatS3WaitSelection(t *testing.T) {
 	expectMissing(t, ".digdag")
 }
 
+func TestCompatS3WaitCommandDefaults(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+inner: {s3_wait>: null, aws: {s3: {_command: fixture/PRIVATE}}}
++outer: {s3_wait>: null, aws: {_command: fixture/PRIVATE, s3: {region: us-east-1}}, bucket: fixture, key: 0}
++both: {s3_wait>: null, aws: {_command: fixture/PRIVATE, s3: {_command: fixture/other}}}
++masked: {s3_wait>: null, aws: {_command: fixture/PRIVATE, s3: {_command: null}}, bucket: fixture, key: 0}
++explicit: {_type: s3_wait, _command: null, aws: {s3: {_command: fixture/PRIVATE}}, bucket: fixture, key: 0}
++path: {s3_wait>: fixture/file, aws: {_command: fixture/PRIVATE}}
+`)
+	for _, target := range []string{"server", "scheduler"} {
+		out := compatibility(t, false, "check", "--compat", "--target", target)
+		expectIssues(t, out, "0 static issues, 3 review items", "REVIEW +job+inner: s3_wait> blank shorthand",
+			"REVIEW +job+outer: s3_wait> blank shorthand", "REVIEW +job+both: s3_wait> blank shorthand")
+	}
+	expectIssues(t, compatibility(t, true, "check", "--compat", "--target", "local"), "requires a server project", "0 review items")
+	write(t, "job.dig", `+conflict: {_type: s3_wait, aws: {s3: {_command: fixture/PRIVATE}}, key: 0}
++endpoint: {s3_wait>: null, aws: {s3: {_command: fixture/PRIVATE, endpoint: 'https://PRIVATE'}}}
+`)
+	out := compatibility(t, true, "check", "--compat", "--target", "server")
+	expectIssues(t, out, "2 static issues, 1 review items", "+job+conflict: s3_wait> expects a path or bucket and key, not both",
+		"+job+endpoint: s3_wait> endpoint requires", "REVIEW +job+endpoint: s3_wait> blank shorthand")
+}
+
 func TestCompatGCSWaitSelection(t *testing.T) {
 	t.Chdir(project(t))
 	write(t, "job.dig", `+inherited: {gcs_wait>: gs://fixture/PRIVATE, gcs: {object: other}}

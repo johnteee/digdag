@@ -107,20 +107,27 @@ func CheckCompatibility(opts run.Options) error {
 				inspectObjectSelection(path, bucket, object, "object", issue, review)
 			}
 		case "s3_wait":
-			if aws, err := all.Nested("aws"); err != nil {
+			aws, err := all.Nested("aws")
+			var s3 *config.Object
+			if err != nil {
 				issue("invalid aws settings")
 			} else if aws != nil {
-				s3, err := aws.Nested("s3")
+				s3, err = aws.Nested("s3")
 				if err != nil {
 					issue("invalid aws.s3 settings")
 				}
-				all = config.Merge(aws, s3, all)
 			}
 			if target == "local" {
 				break
 			}
-			inspectObjectSelection(all.Get("_command"), all.Get("bucket"), all.Get("key"), "key", issue, review)
-			if raw, ok := all.Get("endpoint").(string); ok && !strings.Contains(raw, "${") {
+			get := func(key string) any { return waitOption(key, all, s3, aws) }
+			path := get("_command")
+			if err == nil && all.Has("s3_wait>") && path == nil && waitOption("_command", s3, aws) != nil {
+				review("blank shorthand masks aws.s3._command or aws._command in Go but not in Java")
+			} else {
+				inspectObjectSelection(path, get("bucket"), get("key"), "key", issue, review)
+			}
+			if raw, ok := get("endpoint").(string); ok && !strings.Contains(raw, "${") {
 				if _, err := site.S3WaitTarget(raw); err != nil {
 					issue("endpoint requires HTTP on numeric loopback or the configured config.s3_wait.endpoint")
 				}
@@ -148,6 +155,16 @@ func CheckCompatibility(opts run.Options) error {
 	}
 	if len(report.Problems) > 0 {
 		return errors.New("Go migration issues found or inspection incomplete")
+	}
+	return nil
+}
+
+// Look up scalar options in precedence order. An explicit null masks lower defaults.
+func waitOption(key string, layers ...*config.Object) any {
+	for _, layer := range layers {
+		if layer != nil && layer.Has(key) {
+			return layer.Get(key)
+		}
 	}
 	return nil
 }

@@ -260,6 +260,8 @@ Use `s3_wait>: bucket/key` or leave `s3_wait>:` blank and provide both `bucket` 
 
 For `server` and `scheduler`, `check --compat` reports an `ISSUE` if a literal path conflicts with a literal `bucket` or `key` after applying defaults. It reports `REVIEW` for dynamic object selection unless the literal fields already conflict. It does not evaluate expressions or contact S3.
 
+A blank `s3_wait>:` with a default path gets `REVIEW`: Java uses `aws.s3._command` or, if absent, `aws._command`. Go ignores that path. With `bucket` and `key` also set, Java rejects the conflict but Go reads the specified object. Put the path directly on `s3_wait>:` or remove the default path and supply both fields.
+
 Omit `timeout` or set it to `null` for no deadline. Use unsigned whole units in order, e.g. `1h 30m`. An explicit `0s` still sends one `HEAD`, then times out even if the object exists. With `continue_on_timeout: true`, the task succeeds and clears `s3.last_object` without removing other `s3` values. Otherwise the task fails. Go rejects durations that overflow signed 64-bit milliseconds before sending a request.
 
 Downstream tasks read `s3.last_object.metadata` and `s3.last_object.user_metadata`. Use `metadata["Accept-Ranges"]`, `metadata["Access-Control-Allow-Origin"]` and `metadata["Content-Length"]` with the documented capitalization. Go uses consistent HTTP names and lowercase AWS and user keys; Java can preserve the endpoint's spelling. The last repeated value wins. `Content-Length` and valid `x-amz-mp-parts-count` values are numbers, `ETag` is unquoted and a valid `Last-Modified` is in epoch milliseconds. Go retains a malformed or out-of-range part count as a string; Java retries. User values stay strings and their keys omit `x-amz-meta-`.
