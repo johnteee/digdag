@@ -71,6 +71,31 @@ func TestCompatTargetRestrictions(t *testing.T) {
 	expectIssues(t, compatibility(t, true, "check", "--compat", "--target=local"), "bq_load> requires a server project")
 }
 
+func TestCompatS3WaitSelection(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+zero: {s3_wait>: fixture/PRIVATE, key: 0}
++defaults: {_type: s3_wait, _command: fixture/PRIVATE, aws: {s3: {bucket: ""}}}
++empty: {s3_wait>: "", bucket: fixture, key: PRIVATE}
++known: {s3_wait>: fixture/PRIVATE, bucket: fixture, key: '${PRIVATE}'}
++disabled: {_disable: true, s3_wait>: fixture/PRIVATE, key: 0}
+`)
+	for _, target := range []string{"server", "scheduler"} {
+		out := compatibility(t, true, "check", "--compat", "--target", target)
+		expectIssues(t, out, "4 static issues, 0 review items", "job.dig:1 +job+zero: s3_wait> expects a path or bucket and key, not both",
+			"+job+defaults: s3_wait>", "+job+empty: s3_wait>", "+job+known: s3_wait>")
+	}
+	write(t, "job.dig", `+path: {s3_wait>: fixture/PRIVATE, key: null}
++pair: {s3_wait>: null, bucket: fixture, key: 0}
++dynamic: {s3_wait>: '${PRIVATE}'}
++maybe: {s3_wait>: fixture/PRIVATE, key: '${PRIVATE}'}
+`)
+	for _, target := range []string{"server", "scheduler"} {
+		out := compatibility(t, false, "c", "--compat", "--target", target, "-p", "aws.s3.key=PRIVATE")
+		expectIssues(t, out, "0 static issues, 2 review items", "REVIEW +job+dynamic: s3_wait>", "REVIEW +job+maybe: s3_wait>")
+	}
+	expectMissing(t, ".digdag")
+}
+
 func TestCompatBigQueryActions(t *testing.T) {
 	t.Chdir(project(t))
 	args := []string{"check", "--compat", "--target", "server", "-Xconfig.bq.endpoint=https://127.0.0.1:8443",

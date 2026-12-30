@@ -97,7 +97,11 @@ func CheckCompatibility(opts run.Options) error {
 				}
 				all = config.Merge(aws, s3, all)
 			}
-			if raw, ok := all.Get("endpoint").(string); ok && target != "local" && !strings.Contains(raw, "${") {
+			if target == "local" {
+				break
+			}
+			inspectS3Selection(all, issue, review)
+			if raw, ok := all.Get("endpoint").(string); ok && !strings.Contains(raw, "${") {
 				if _, err := site.S3WaitTarget(raw); err != nil {
 					issue("endpoint requires HTTP on numeric loopback or the configured config.s3_wait.endpoint")
 				}
@@ -127,6 +131,26 @@ func CheckCompatibility(opts run.Options) error {
 		return errors.New("Go migration issues found or inspection incomplete")
 	}
 	return nil
+}
+
+func inspectS3Selection(all *config.Object, issue, review func(string)) {
+	// An expression may resolve to null. It cannot undo a conflict between
+	// the other two literal fields.
+	dynamic := false
+	supplied := func(key string) bool {
+		value := all.Get(key)
+		if text, ok := value.(string); ok && strings.Contains(text, "${") {
+			dynamic = true
+			return false
+		}
+		return value != nil
+	}
+	path, bucket, key := supplied("_command"), supplied("bucket"), supplied("key")
+	if path && (bucket || key) {
+		issue("expects a path or bucket and key, not both")
+	} else if dynamic {
+		review("dynamic object selection not inspected")
+	}
 }
 
 // Don't try to parse an unevaluated reference as a literal table or URI.
