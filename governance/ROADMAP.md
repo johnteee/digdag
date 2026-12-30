@@ -1,6 +1,6 @@
 # Go port roadmap
 
-What the [Go implementation](../digdag-go) does not do yet, as of GO-141. The [behavior contracts](README.md) define what a port must preserve; this page only tracks scope. A listing is not permission to start: follow the [change decisions](README.md#change-decisions).
+What the [Go implementation](../digdag-go) does not do yet, as of GO-143. The [behavior contracts](README.md) define what a port must preserve; this page only tracks scope. A listing is not permission to start: follow the [change decisions](README.md#change-decisions).
 
 - **Backlog:** Java implements it, so its observed behavior is the reference. In scope, not scheduled.
 - **Deferred:** Java has no implementation to follow. The approach below is a **guess**, kept so the idea is not lost. It needs a maintainer decision before any code.
@@ -197,6 +197,8 @@ Distinguish this from a **new deadline**: set `duration: '00:00:01'`, sleep two 
 **Dependency defaults, branches and restart (GO-136–138).** In local `run` and `server --memory`, vary `require>`'s `params` and `rerun_on` separately, without inherited values. Compare null with omission. Check the child's input, the parent's next task and the selected attempt ID: with a previous failure, `rerun_on: null` must reuse it, `failed` must retry it and `'null'` must fail without selecting a target. For `if>`, compare branch writes and the successor with literal and evaluated strings, including `' true '`, `' false '` and `'null'`. Check Go's `check --compat` separately. A missing condition (`if>: null`) is different: Java runs preceding tasks before failing, while Go rejects it at `run` and `push` before any task writes. Run [generated-restart](README.md#prepared-acceptance-projects) with separate Java and Go histories to check reuse after a clean restart.
 
 **Changed revisions, dependency selectors and local replay (GO-139–141).** Check [failure inside a reused group](README.md#inv-retry-001-server-retry) separately from [local replay with changed inputs](README.md#prepared-acceptance-projects). For `require>`, compare local `run`, `server --memory` and Go's static scan. Publish the same child name in two projects with distinct writes. A null `project_name` must not override an explicit ID; a null `project_id` must fail without dispatch. Seed an ordinary attempt and two named retries. Check the target IDs and the parent's successor: a null `retry_attempt_name` follows the latest attempt, a specified name selects that retry, and the string `'null'` names a distinct retry.
+
+**Dependency time and named retries (GO-142–143).** In one local `run`, require the child twice. On `server --memory`, start it first and copy the time from a second start's conflict. Compare `'2016-01-01T00:00Z'`, full seconds and `'2016-01-01T02:00:00.500+02:00'`: one child write and a successful parent successor. Check the server target IDs. Offsets `+19:00` and `+08:60` must select nothing and block the successor. Separately, seed a child success, a failed retry `first` and a successful retry `last` in one session. Make any new attempt write once and fail. `rerun_on: failed` with `first` and `all` with `last` must report that new failure and block the successor. `failed` with `last` must reuse it and continue. Check prior attempts and tasks remain unchanged.
 
 ## Deferred
 
