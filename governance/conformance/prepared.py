@@ -52,6 +52,12 @@ INCLUDE = {
     'tasks/conditions.py': 'fc2ed0392a0f80a31bffcbaf348734c2f0cfcf8668b06d8a1aaadbc9742d6ce4',
     'tasks/__init__.py': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
 }
+PARAMS = {
+    'params.dig': '479a9fa4ccf288570269426140dd365b39e703db928ac052d4b8f075d4d62c62',
+    'params_child.dig': '6191a799e1327625363b72cd40748913e4e9a7129fbf6a3fd0e3a5447406ab09',
+    'tasks/params.py': '3d7f2f3bd30313184fce3df28455d3c4593b3e2588220156e5e0d2b73d8487a5',
+    'tasks/__init__.py': INCLUDE['tasks/__init__.py'],
+}
 INCLUDE_FILES = {'output.Z': 'zzzzzzzzzz', 'output.gz': 'defldefl', 'output.bzip2': 'bz2bz2'}
 INCLUDE_STORES = {
     '+include+conditions+algorithms+try+zlib': {'path_zlib': 'output.Z', 'size_zlib': 10},
@@ -492,9 +498,9 @@ def sla_cases(build, host):
         print(f'  PASS {host} SLA clock, default delivery and disabled silence', flush=True)
 
 
-def include_files():
+def example_files(pins):
     files = {}
-    for name, expected in INCLUDE.items():
+    for name, expected in pins.items():
         data = (EXAMPLES / name).read_bytes()
         expect('review example before dispatch: ' + name, hashlib.sha256(data).hexdigest(), expected)
         files[name] = data.decode('utf-8')
@@ -575,7 +581,7 @@ def archive_members(server, project, revision):
 def include_local(build):
     root = build.root / 'local'
     root.mkdir()
-    folder = project(root, 'include', include_files())
+    folder = project(root, 'include', example_files(INCLUDE))
     logs = root / 'logs'
     text = build.cli(folder, 'run', 'include.dig', '-t', SESSION, '-o', str(root / 'state'),
                      '--task-log', str(logs), '-p', 'python=' + sys.executable, '--max-task-threads', '4')
@@ -583,7 +589,7 @@ def include_local(build):
     check_include_logs('local logs', logs)
     expect('local branch files', include_outputs(folder), INCLUDE_FILES)
     expect('local stored parameters', local_stores(build, root / 'state'), INCLUDE_STORES)
-    files = include_files()
+    files = example_files(INCLUDE)
     del files['conditions.dig']
     missing = project(root, 'missing', files)
     error = build.cli(missing, 'run', 'include.dig', '-t', SESSION, '-o', str(root / 'missing-state'),
@@ -604,7 +610,7 @@ def include_order(build):
     for first in ('gzip', 'bzip2'):
         root = build.root / ('order-' + first)
         root.mkdir()
-        files = {name: data for name, data in include_files().items() if name.startswith('tasks/')}
+        files = {name: data for name, data in example_files(INCLUDE).items() if name.startswith('tasks/')}
         branches = ''
         for name, method in (('gzip', 'deflate'), ('bzip2', 'bzip2')):
             branches += f'''    +{name}:
@@ -648,7 +654,7 @@ def include_server(build):
     logs = build.root / 'logs'
     with serving(build, ['--memory'], '-Xlog-server.type=local',
                  f'-Xlog-server.local.path={logs}') as (server, _, _):
-        files = include_files()
+        files = example_files(INCLUDE)
         missing = project(build.root, 'missing', {name: data for name, data in files.items() if name != 'conditions.dig'})
         error = push(server, missing, code=1)
         if 'conditions.dig' not in error:
@@ -697,6 +703,87 @@ def include_cases(build):
     include_local(build)
     include_order(build)
     include_server(build)
+
+
+def params_example(build):
+    files = example_files(PARAMS)
+    local = project(build.root, 'local', files)
+    python = 'python=' + sys.executable
+    stamp = SESSION + 'T00:00:00+00:00'
+    carried = 'show_export: table = carried information'
+    expected = [
+        'workflow is running for ' + stamp,
+        'simple: data = local data',
+        'simple: number = local number',
+        "export_params_step1: mysql = {'user': 'exported'}",
+        "export_params_step2: mysql = {'user': 'exported'}",
+        'export_params_step2: table = local table',
+        "export_overwrite: mysql = {'user': 'overwrite'}",
+        "export_params_step3: mysql = {'user': 'exported'}",
+        carried, carried,
+    ]
+
+    def output(text):
+        # The sh> trace contains the command, not proof of its output.
+        return [line for line in text.splitlines()
+                if line.startswith(('workflow is running for ', 'simple:', 'export_', 'show_export:'))]
+
+    text = build.cli(local, 'run', 'params.dig', '-t', SESSION, '-o', str(build.root / 'state'), '-p', python)
+    expect('local params output in order', output(text), expected)
+
+    # Publish a fresh copy, not Python caches or state left by the local run.
+    folder = project(build.root, 'carried', files)
+    with serving(build, ['--memory'], '-Xlog-server.type=local',
+                 f'-Xlog-server.local.path={build.root}/logs') as (server, _, _):
+        push(server, folder)
+        folder.rename(build.root / 'moved')
+        info, = server.api('projects?name=carried')['projects']
+        expect('params archive', archive_members(server, info['id'], 'one'),
+               {name: data.encode('utf-8') for name, data in files.items()})
+        attempt = finished(server, start(server, folder, 'params', '-p', python))
+        expect('params session', attempt['sessionTime'], stamp)
+        rows = tasks(server, attempt)
+        names = {row['id']: row['fullName'] for row in rows}
+        graph = [(row['fullName'], names[row['parentId']] if row.get('parentId') is not None else None,
+                  [names[i] for i in row['upstreams']]) for row in rows]
+        group = '+params+export_params_1'
+        nested = group + '+export_overwrite'
+        second = '+params+export_params_2'
+        producer = second + '+set_export_and_call_child'
+        call = producer + '^sub+subtask0'
+        child = call + '^sub'
+        readers = [child + '+export_params_dependent' + n for n in ('1', '2')]
+        expect('params graph', graph, [
+            ('+params', None, []),
+            ('+params+builtin', '+params', []),
+            ('+params+simple', '+params', ['+params+builtin']),
+            (group, '+params', ['+params+simple']),
+            (group + '+step1', group, []),
+            (group + '+step2', group, [group + '+step1']),
+            (nested, group, [group + '+step2']),
+            (nested + '+nested', nested, []),
+            (group + '+step3', group, [nested]),
+            (second, '+params', [group]),
+            (producer, second, []),
+            (producer + '^sub', producer, []),
+            (call, producer + '^sub', []),
+            (child, call, []),
+            (readers[0], child, []),
+            (readers[1], child, [readers[0]]),
+        ])
+        expect('params task states', {row['state'] for row in rows}, {'success'})
+        expect('scoped exports', {r['fullName']: r['exportParams'] for r in rows if r['exportParams']}, {
+            group: {'mysql': {'user': 'exported'}},
+            nested: {'mysql': {'user': 'overwrite'}},
+            producer: {'table': 'carried information'},
+        })
+        expect('exports are not stores', [r['storeParams'] for r in rows if r['storeParams']], [])
+        # The server can return log files in a different order. Check both
+        # readers individually: two identical lines from one would not suffice.
+        expect('params logs', sorted(output(server.cli('log', attempt['id']))), sorted(expected))
+        for reader in readers:
+            expect(reader, output(server.cli('log', attempt['id'], reader)), [carried])
+    print('  PASS params local output, published archive, scoped exports and generated call graph', flush=True)
 
 
 def ordered_tasks(build):
@@ -772,7 +859,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('jar', type=Path)
     parser.add_argument('native', type=Path)
-    cases = ('local', 'publication', 'sessions', 'runtime', 'sla', 'shutdown', 'catalog', 'include', 'arrays')
+    cases = ('local', 'publication', 'sessions', 'runtime', 'sla', 'shutdown', 'catalog', 'include', 'arrays', 'params')
     parser.add_argument('--case', choices=cases, action='append')
     args = parser.parse_args()
     java, go = args.jar.resolve(strict=True), args.native.resolve(strict=True)
@@ -818,6 +905,8 @@ def main():
                 include_cases(runtime('include'))
             if 'arrays' in selected:
                 ordered_tasks(runtime('arrays'))
+            if 'params' in selected:
+                params_example(runtime('params'))
 
 
 if __name__ == '__main__':
