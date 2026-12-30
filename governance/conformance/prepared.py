@@ -699,11 +699,80 @@ def include_cases(build):
     include_server(build)
 
 
+def ordered_tasks(build):
+    # Same graph, once as plain mappings and once with replacement at both
+    # levels. Recursively merging +x would retain fail> alongside sh>.
+    plain = """+head: {sh>: 'echo new >> ${dest}'}
++group:
+  +x: {sh>: 'echo x >> ${dest}'}
+  +y: {sh>: 'echo y >> ${dest}'}
+  +z: {sh>: 'echo z >> ${dest}'}
++empty: {}
+"""
+    ordered = """+head:
+  - sh>: echo old >> ${dest}
+  - sh>: echo new >> ${dest}
++group:
+  - +x: {fail>: replaced}
+    +y: {sh>: 'echo y >> ${dest}'}
+  - +x:
+      - sh>: echo x >> ${dest}
+  - +z: {sh>: 'echo z >> ${dest}'}
++empty: []
+"""
+    folder = project(build.root, 'arrays', {'plain.dig': plain, 'ordered.dig': ordered})
+    expected = ['new', 'x', 'y', 'z']
+    listing = build.cli(folder, 'check')
+    for name in ('plain', 'ordered'):
+        if name + ' (7 tasks)' not in listing:
+            raise ValueError('wrong check graph: ' + listing)
+        dest = build.root / ('local-' + name)
+        build.cli(folder, 'run', name, '--session', SESSION, '--no-save', '-p', 'dest=' + str(dest))
+        expect(name + ' local writes', dest.read_text().splitlines(), expected)
+
+    with serving(build, ['--memory']) as (server, _, _):
+        push(server, folder)
+        published = server.api('workflows')['workflows']
+        dest = build.root / 'rejected'
+        java = build.command[0] == 'java'
+        for revision, body, diagnostic in (
+                ('mixed', '[{sh>: true}, 5]', 'Expected object' if java else 'expected a mapping'),
+                ('operators', '[{sh>: true}, {echo>: bad}]', 'more than one operator'),
+                ('duplicate', '[{sh>: true, sh>: false}]', 'Duplicated keys')):
+            (folder / 'ordered.dig').write_text("+first: {sh>: 'touch ${dest}'}\n+bad: " + body + '\n')
+            for args in [('check',), ('run', 'ordered', '--session', SESSION, '--no-save', '-p', 'dest=' + str(dest))]:
+                text = build.cli(folder, *args, code=1)
+                if diagnostic not in text:
+                    raise ValueError(f'{revision} {args[0]}: wrong rejection: {text[-1000:]}')
+            error = server.cli('push', folder.name, '--project', str(folder), '-r', revision, code=1)
+            reason = 'HTTP 500' if java and revision == 'mixed' else diagnostic
+            if reason not in error or (not java and revision == 'mixed' and 'HTTP 400' not in error):
+                raise ValueError(f'{revision} push: wrong rejection: {error[-1000:]}')
+            expect(revision + ' no effects', dest.exists(), False)
+            expect(revision + ' unchanged workflows', server.api('workflows')['workflows'], published)
+            expect(revision + ' no attempts', server.api('attempts')['attempts'], [])
+
+        # Start the last good revision, not a re-upload of the original files.
+        for name in ('plain', 'ordered'):
+            dest = build.root / ('server-' + name)
+            attempt = finished(server, start(server, folder, name, '-p', 'dest=' + str(dest)))
+            rows = tasks(server, attempt)
+            names = {row['id']: row['fullName'] for row in rows}
+            graph = [(r['fullName'], [names[k] for k in r['upstreams']], r['state']) for r in rows]
+            edges = [('', None), ('+head', None), ('+group', '+head'), ('+group+x', None),
+                     ('+group+y', '+group+x'), ('+group+z', '+group+y'), ('+empty', '+group')]
+            root = '+' + name
+            expect(name + ' graph', graph, [(root + task, [root + prev] if prev else [], 'success')
+                                            for task, prev in edges])
+            expect(name + ' server writes', dest.read_text().splitlines(), expected)
+    print('  PASS ordered task mappings, local and published graphs, rejection and retained revision', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('jar', type=Path)
     parser.add_argument('native', type=Path)
-    cases = ('local', 'publication', 'sessions', 'runtime', 'sla', 'shutdown', 'catalog', 'include')
+    cases = ('local', 'publication', 'sessions', 'runtime', 'sla', 'shutdown', 'catalog', 'include', 'arrays')
     parser.add_argument('--case', choices=cases, action='append')
     args = parser.parse_args()
     java, go = args.jar.resolve(strict=True), args.native.resolve(strict=True)
@@ -747,6 +816,8 @@ def main():
                     sla_cases(runtime('clock-' + host), host)
             if 'include' in selected:
                 include_cases(runtime('include'))
+            if 'arrays' in selected:
+                ordered_tasks(runtime('arrays'))
 
 
 if __name__ == '__main__':

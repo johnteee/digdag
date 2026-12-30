@@ -127,6 +127,33 @@ func (o *Object) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// OrderedMapping reads a mapping or Java's ordered array of mappings.
+// Unlike Merge, later fields replace whole values at their first position.
+func OrderedMapping(value any) (*Object, bool) {
+	if obj, ok := value.(*Object); ok {
+		return obj, true
+	}
+	items, ok := value.([]any)
+	if !ok {
+		return nil, false
+	}
+	if len(items) == 1 {
+		obj, ok := items[0].(*Object)
+		return obj, ok
+	}
+	out := &Object{}
+	for _, item := range items {
+		obj, ok := item.(*Object)
+		if !ok {
+			return nil, false
+		}
+		for _, f := range obj.Fields {
+			out.put(f)
+		}
+	}
+	return out, true
+}
+
 // Merge overlays objects recursively, replacing arrays and scalars. Only
 // colliding objects need a new container; task scopes share unmodified values.
 func Merge(layers ...*Object) *Object {

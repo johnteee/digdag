@@ -39,6 +39,39 @@ func TestSelectionUsesDependenciesNotDeclarationRange(t *testing.T) {
 	expectFile(t, "other", "ready\n")
 }
 
+func TestOrderedTaskMappings(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "child.dig", "+emit: [{sh>: touch wrong}, {sh>: printf C >> trace}]\n")
+	write(t, "job.dig", `+before: [{sh>: touch wrong}, {sh>: printf A >> trace}]
++group:
+  - +first: {wrong>: replaced}
+    +second: {call>: child}
+  - +first:
+      - _export: {discard: stale}
+        sh>: printf '${typeof discard}' >> trace
+      - _export: {keep: B}
+        sh>: printf '${keep}:${typeof discard}' >> trace
++empty: []
++last:
+  if>: true
+  _do:
+    +generated: [{sh>: touch wrong}, {sh>: printf D >> trace}]
+`)
+	expectIssues(t, compatibility(t, false, "check", "--compat"), "0 static issues")
+	invoke(t, "", "job", "-d", "--no-save", "-t", "2016-01-01")
+	expectMissing(t, "trace")
+	invoke(t, "", "job", "-t", "2016-01-01")
+	expectFile(t, "trace", "AB:undefinedCD")
+	invoke(t, "", "job")
+	expectFile(t, "trace", "AB:undefinedCD")
+	expectMissing(t, "wrong")
+
+	write(t, "child.dig", "+emit:\n  - td>: old\n  - td>: PRIVATE\n")
+	out := compatibility(t, true, "check", "--compat")
+	expectIssues(t, out, "child.dig:3 +child+emit: unsupported operator td>",
+		"child.dig:3 +job+group+second/call+emit: unsupported operator td>")
+}
+
 func TestNestedTimezoneDoesNotChangeTheSession(t *testing.T) {
 	t.Chdir(project(t))
 	for _, zone := range []string{"Asia/Tokyo", "Not/AZone", "{a: b}", ""} {

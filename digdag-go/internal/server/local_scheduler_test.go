@@ -37,6 +37,24 @@ func localFile(t *testing.T, dir, name, text string) string {
 	return path
 }
 
+func TestOrderedTaskRevisionReplay(t *testing.T) {
+	settings := directorySettings(t)
+	dir := t.TempDir()
+	settings.Scheduler = &config.Scheduler{Dir: dir}
+	localFile(t, dir, "job.dig", "+step: [{sh>: echo old >> trace}, {sh>: echo chosen >> trace}]\n")
+	withStore(t, settings, func(f fixture) {
+		localFile(t, dir, "job.dig", "+step: {sh>: echo newer >> trace}\n")
+		if err := f.s.reloadProject(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	withStore(t, settings, func(f fixture) {
+		a := decode[attemptInfo](t, f.request("attempts", []byte(`{"workflowId":"1","sessionTime":"2016-01-01T00:00:00Z","params":{}}`)), 200)
+		f.finished(t, a, true)
+		checkEffects(t, filepath.Join(dir, "trace"), "chosen\n")
+	})
+}
+
 func TestLocalSchedulerReloadAndRevisionScope(t *testing.T) {
 	t.Setenv("DIGDAG_CONFIG", "")
 	dir, private := t.TempDir(), t.TempDir()

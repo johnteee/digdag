@@ -327,8 +327,8 @@ func validateFile(root *config.Object, archive bool) error {
 		if strings.Contains(f.Key, "^") {
 			return atField(f, fmt.Errorf("task name must not contain ^ character: %q", f.Key))
 		}
-		if _, ok := f.Value.(*config.Object); !archive && !ok {
-			return fmt.Errorf("%s:%d: %s: expected a mapping", f.File, f.Line, f.Key)
+		if !archive && !childMapping(f.Value) {
+			return atField(f, fmt.Errorf("%s: expected a mapping or array of mappings", f.Key))
 		}
 	}
 	return nil
@@ -646,12 +646,9 @@ func (t *Task) group(body *config.Object) error {
 		if !strings.HasPrefix(f.Key, "+") {
 			continue
 		}
-		cfg, ok := f.Value.(*config.Object)
-		if !ok && t.mode == siblingMode {
-			cfg, ok = orderedTask(f.Value)
-		}
+		cfg, ok := config.OrderedMapping(f.Value)
 		if !ok {
-			return atField(f, fmt.Errorf("%s: expected a mapping", f.Key))
+			return atField(f, fmt.Errorf("%s: expected a mapping or array of mappings", f.Key))
 		}
 		i := len(t.Children)
 		child := t.child(f.Key)
@@ -697,26 +694,6 @@ func (t *Task) group(body *config.Object) error {
 		t.Children = append(t.Children, child)
 	}
 	return nil
-}
-
-// Java's getNestedOrderedOrGetEmpty overlays an array of mappings in
-// declaration order. setAll replaces whole values, unlike config.Merge.
-func orderedTask(value any) (*config.Object, bool) {
-	items, ok := value.([]any)
-	if !ok {
-		return nil, false
-	}
-	out := &config.Object{}
-	for _, item := range items {
-		obj, ok := item.(*config.Object)
-		if !ok {
-			return nil, false
-		}
-		for _, f := range obj.Fields {
-			out.Set(f.Key, f.Value)
-		}
-	}
-	return out, true
 }
 
 // Java treats a nonpositive limit as unbounded, ignoring extra keys.

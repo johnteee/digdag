@@ -238,9 +238,9 @@ func (s *scanner) task(t *Task, body, inherited *config.Object, source config.Fi
 			s.setting(path, f)
 			continue
 		}
-		child, ok := f.Value.(*config.Object)
+		child, ok := config.OrderedMapping(f.Value)
 		if !ok {
-			s.problem(path+f.Key, f, "expected a task mapping")
+			s.problem(path+f.Key, f, "expected a mapping or array of mappings")
 			continue
 		}
 		s.task(t.child(f.Key), child, scope, f, parallel, siblings)
