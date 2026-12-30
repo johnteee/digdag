@@ -3,20 +3,23 @@
 import argparse
 import contextlib
 from datetime import datetime, timedelta, timezone
+import gzip
 import hashlib
 import http.client
 import http.server
+import io
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
 
 from recovery import finished, serving, tasks, wait_for
-from run import Digdag, FIXTURES, HOST, SESSION, TIMEOUT, Server, expect, outputs
+from run import Digdag, FIXTURES, HERE, HOST, SESSION, TIMEOUT, Server, expect, outputs
 
 # Only these bytes and the fixed layouts below are executable. Neither the raw
 # inventory, an operator name nor an additional project can select a source.
@@ -41,6 +44,37 @@ SOURCES = {
     'sla/time_alert_default.dig': '2bb01c67a6303f2796424d58de7d6205343ffe72e1dbb011fc5ff0572735288a',
     'sla/time_alert_disabled.dig': 'f1c1bcd16f9d02fc7b0337b414f69be0a82175d30a8d5778360ad0f2998a9820',
 }
+EXAMPLES = HERE.parents[1] / 'examples'
+INCLUDE = {
+    'include.dig': 'ef4a2f2d402e938e7ec536590ff4339bf1510159e2b43c2fa0c46e7d95a9a91c',
+    'basic.dig': '0b56ed8913a20db1a4c2281a560f23aa5aa0f6365cdf47c3c355c3fd3854c870',
+    'conditions.dig': '74403d8971abb3e36609bf9004a385eb4af2ce59e9e620f24426396d3581a644',
+    'tasks/conditions.py': 'fc2ed0392a0f80a31bffcbaf348734c2f0cfcf8668b06d8a1aaadbc9742d6ce4',
+    'tasks/__init__.py': 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+}
+INCLUDE_FILES = {'output.Z': 'zzzzzzzzzz', 'output.gz': 'defldefl', 'output.bzip2': 'bz2bz2'}
+INCLUDE_STORES = {
+    '+include+conditions+algorithms+try+zlib': {'path_zlib': 'output.Z', 'size_zlib': 10},
+    '+include+conditions+algorithms+try+gzip': {'path_deflate': 'output.gz', 'size_deflate': 8},
+    '+include+conditions+algorithms+try+bzip2': {'path_deflate': 'output.bz2', 'size_deflate': 6},
+    '+include+conditions+algorithms+decide': {'best_path': 'output.bz2'},
+}
+INCLUDE_LINES = (
+    'this task runs first.', 'this task runs next.', 'tasks can be nested like this.',
+    'nesting is useful for grouping', 'bar and baz run in parallel',
+    'if parallel: true is set, child tasks run in parallel',
+    'please check other examples in examples/ directory for more features.',
+    'using file: output.bz2',
+)
+# Tasks within a stage are independent. Compare successive stages, not the
+# directory order of log files or the finish order of parallel siblings.
+INCLUDE_STAGES = (
+    ('basic+my_task_1',), ('basic+my_task_2',),
+    ('basic+any_task_name_here+nested_task',), ('basic+any_task_name_here+nested_task_2',),
+    ('basic+parallel_task_foo+bar', 'basic+parallel_task_foo+baz'), ('basic+abc',),
+    tuple('conditions+algorithms+try+' + name for name in ('zlib', 'gzip', 'bzip2')),
+    ('conditions+algorithms+decide',), ('conditions+show',),
+)
 
 
 def source(name):
@@ -458,11 +492,218 @@ def sla_cases(build, host):
         print(f'  PASS {host} SLA clock, default delivery and disabled silence', flush=True)
 
 
+def include_files():
+    files = {}
+    for name, expected in INCLUDE.items():
+        data = (EXAMPLES / name).read_bytes()
+        expect('review example before dispatch: ' + name, hashlib.sha256(data).hexdigest(), expected)
+        files[name] = data.decode('utf-8')
+    return files
+
+
+def include_outputs(folder):
+    return {p.name: p.read_text() for p in folder.glob('output.*')}
+
+
+def check_include_text(label, text, ordered=False):
+    # The operator trace includes the echo command even if it never ran.
+    lines = text.splitlines()
+    for line in INCLUDE_LINES:
+        expect(label + ' ' + line, lines.count(line), 1)
+    if ordered:
+        # The two parallel echo tasks can appear in either order.
+        positions = [lines.index(line) for line in INCLUDE_LINES]
+        positions[4:6] = sorted(positions[4:6])
+        expect(label + ' order', positions, sorted(positions))
+
+
+def check_include_logs(label, folder):
+    times = {}
+    logs = []
+    for path in folder.rglob('*'):
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        text = (gzip.decompress(data) if data.startswith(b'\x1f\x8b') else data).decode('utf-8')
+        logs.append(text)
+        match = re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d+)', text)
+        if match:
+            name = path.name.split('@')[0].removeprefix('+include+')
+            expect(label + ' duplicate task log ' + name, name in times, False)
+            times[name] = datetime.strptime(match.group(1), '%Y-%m-%d %H:%M:%S.%f')
+    check_include_text(label, '\n'.join(logs))
+    for prev, following in zip(INCLUDE_STAGES, INCLUDE_STAGES[1:]):
+        expect(label + ' before ' + following[0], max(times[t] for t in prev) <= min(times[t] for t in following), True)
+
+
+def local_stores(build, state):
+    stores = {}
+    if build.command[0] == 'java':
+        folder, = [p for p in state.iterdir() if p.is_dir()]
+        for path in folder.glob('*.yml'):
+            text = path.read_text()
+            name, = re.findall(r'^fullName: "([^"]+)"$', text, re.M)
+            block = re.search(r'^  storeParams:\n((?:    .*\n)*)', text, re.M)
+            if block:
+                stores[name] = {k: (int(v) if v.isdigit() else v.strip('"'))
+                                for k, v in re.findall(r'^    ([^:]+): (.*)$', block.group(1), re.M)}
+            elif re.search(r'^  storeParams: \{\}$', text, re.M):
+                stores[name] = {}
+    else:
+        journal, = [p for p in state.rglob('*') if p.is_file()]
+        for line in journal.read_text().splitlines():
+            if line.startswith('result '):
+                name, raw = line[7:].split('\t', 1)
+                stores[name] = json.loads(raw).get('store_params', {})
+    return {name: value for name, value in stores.items() if value}
+
+
+def archive_members(server, project, revision):
+    with contextlib.closing(http.client.HTTPConnection(HOST, server.port, timeout=5)) as conn:
+        conn.request('GET', f'/api/projects/{project}/archive?revision={revision}&direct_download=false')
+        reply = conn.getresponse()
+        expect('archive status', reply.status, 200)
+        body = reply.read()
+    members = {}
+    with tarfile.open(fileobj=io.BytesIO(body), mode='r:gz') as archive:
+        for member in archive.getmembers():
+            if member.isfile():
+                members[member.name] = archive.extractfile(member).read()
+    return members
+
+
+def include_local(build):
+    root = build.root / 'local'
+    root.mkdir()
+    folder = project(root, 'include', include_files())
+    logs = root / 'logs'
+    text = build.cli(folder, 'run', 'include.dig', '-t', SESSION, '-o', str(root / 'state'),
+                     '--task-log', str(logs), '-p', 'python=' + sys.executable, '--max-task-threads', '4')
+    check_include_text('local cli', text, ordered=True)
+    check_include_logs('local logs', logs)
+    expect('local branch files', include_outputs(folder), INCLUDE_FILES)
+    expect('local stored parameters', local_stores(build, root / 'state'), INCLUDE_STORES)
+    files = include_files()
+    del files['conditions.dig']
+    missing = project(root, 'missing', files)
+    error = build.cli(missing, 'run', 'include.dig', '-t', SESSION, '-o', str(root / 'missing-state'),
+                      '--task-log', str(root / 'missing-logs'), '-p', 'python=' + sys.executable, code=1)
+    if 'conditions.dig' not in error:
+        raise ValueError('missing include was not diagnosed: ' + error[-1000:])
+    expect('missing include files', include_outputs(missing), {})
+    expect('missing include sources only', sorted(str(p.relative_to(missing)) for p in missing.rglob('*') if p.is_file()),
+           sorted(files))
+    for directory in ('missing-state', 'missing-logs'):
+        expect(directory, [p for p in (root / directory).rglob('*') if p.is_file()], [])
+    print('  PASS local include files, stores, selection, order and missing include', flush=True)
+
+
+def include_order(build):
+    # Server tasks do not share a workspace, so finish order is forced on local run.
+    stores = []
+    for first in ('gzip', 'bzip2'):
+        root = build.root / ('order-' + first)
+        root.mkdir()
+        files = {name: data for name, data in include_files().items() if name.startswith('tasks/')}
+        branches = ''
+        for name, method in (('gzip', 'deflate'), ('bzip2', 'bzip2')):
+            branches += f'''    +{name}:
+      +gate:
+        sh>: |
+          n=0
+          while [ {name} != {first} ] && [ ! -s order.out ]; do
+            n=$((n+1)); [ "$n" -lt 400 ] || exit 1
+            sleep 0.05
+          done
+      +run:
+        py>: tasks.conditions.Algorithm.{method}
+      +mark:
+        sh>: echo {name} >> order.out
+'''
+        files['order.dig'] = f'''timezone: UTC
++algorithms:
+  +try:
+    _parallel: true
+    +zlib:
+      py>: tasks.conditions.Algorithm.zlib
+{branches}  +decide:
+    py>: tasks.conditions.Algorithm.decide_algorithm
++show:
+  py>: tasks.conditions.show_algorithm
+'''
+        folder = project(root, 'order', files)
+        text = build.cli(folder, 'run', 'order.dig', '-t', SESSION, '-o', str(root / 'state'),
+                         '-p', 'python=' + sys.executable, '--max-task-threads', '4')
+        other = 'bzip2' if first == 'gzip' else 'gzip'
+        expect(first + ' finish order', (folder / 'order.out').read_text().splitlines(), [first, other])
+        expect(first + ' branch files', include_outputs(folder), INCLUDE_FILES)
+        expect(first + ' printed selection', 'using file: output.bz2' in text, True)
+        stores.append(local_stores(build, root / 'state'))
+    expect('forced orders keep the same merge', stores[0], stores[1])
+    expect('forced merge selection', stores[0]['+order+algorithms+decide'], {'best_path': 'output.bz2'})
+    print('  PASS opposite finish orders keep graph-order path_deflate merge', flush=True)
+
+
+def include_server(build):
+    logs = build.root / 'logs'
+    with serving(build, ['--memory'], '-Xlog-server.type=local',
+                 f'-Xlog-server.local.path={logs}') as (server, _, _):
+        files = include_files()
+        missing = project(build.root, 'missing', {name: data for name, data in files.items() if name != 'conditions.dig'})
+        error = push(server, missing, code=1)
+        if 'conditions.dig' not in error:
+            raise ValueError('missing include was not diagnosed at push: ' + error[-1000:])
+        expect('no rejected include project', server.api('projects?name=missing')['projects'], [])
+        expect('no attempts after rejected include', server.api('attempts?include_retried=true')['attempts'], [])
+        folder = project(build.root, 'include', files)
+        push(server, folder)
+        info, = server.api('projects?name=include')['projects']
+        members = archive_members(server, info['id'], 'one')
+        expect('archive paths and bytes', members, {name: data.encode('utf-8') for name, data in files.items()})
+        workflows = sorted(w['name'] for w in server.api('workflows')['workflows'] if w['project']['name'] == 'include')
+        expect('published include workflows', workflows, ['basic', 'conditions', 'include'])
+        attempt = finished(server, start(server, folder, 'include', '-p', 'python=' + sys.executable))
+        expect('attempt python', attempt['params'].get('python'), sys.executable)
+        complete = tasks(server, attempt)
+        rows = {t['fullName']: t for t in complete}
+        groups = ('basic', 'basic+any_task_name_here', 'basic+parallel_task_foo',
+                  'conditions', 'conditions+algorithms', 'conditions+algorithms+try')
+        names = list(groups) + [name for stage in INCLUDE_STAGES for name in stage]
+        expect('terminal include tasks', sorted(t['fullName'] for t in complete),
+               sorted(['+include'] + ['+include+' + name for name in names]))
+        expect('all include tasks succeeded', {t['state'] for t in complete}, {'success'})
+        for chain in (('basic', 'conditions'),
+                      ('basic+my_task_1', 'basic+my_task_2', 'basic+any_task_name_here', 'basic+parallel_task_foo', 'basic+abc'),
+                      INCLUDE_STAGES[2] + INCLUDE_STAGES[3],
+                      ('conditions+algorithms', 'conditions+show'),
+                      ('conditions+algorithms+try', 'conditions+algorithms+decide')):
+            for prev, name in zip(chain, chain[1:]):
+                expect(name + ' upstream', rows['+include+' + name]['upstreams'], [rows['+include+' + prev]['id']])
+        for stage in INCLUDE_STAGES:
+            if len(stage) > 1:
+                for name in stage:
+                    expect(name + ' parallel', rows['+include+' + name]['upstreams'], [])
+        expect('server stored parameters',
+               {name: row['storeParams'] for name, row in rows.items() if row['storeParams']}, INCLUDE_STORES)
+        check_include_text('server cli logs', server.cli('log', attempt['id']))
+        check_include_logs('server logs', logs)
+        expect('server project has no task files', include_outputs(folder), {})
+        expect('server sources unchanged',
+               {str(p.relative_to(folder)): p.read_text() for p in folder.rglob('*') if p.is_file()}, files)
+    print('  PASS server include archive, tasks, stores, logs and missing publication', flush=True)
+
+
+def include_cases(build):
+    include_local(build)
+    include_order(build)
+    include_server(build)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('jar', type=Path)
     parser.add_argument('native', type=Path)
-    cases = ('local', 'publication', 'sessions', 'runtime', 'sla', 'shutdown', 'catalog')
+    cases = ('local', 'publication', 'sessions', 'runtime', 'sla', 'shutdown', 'catalog', 'include')
     parser.add_argument('--case', choices=cases, action='append')
     args = parser.parse_args()
     java, go = args.jar.resolve(strict=True), args.native.resolve(strict=True)
@@ -504,6 +745,8 @@ def main():
             if 'sla' in selected:
                 for host in ('localhost', HOST):
                     sla_cases(runtime('clock-' + host), host)
+            if 'include' in selected:
+                include_cases(runtime('include'))
 
 
 if __name__ == '__main__':
