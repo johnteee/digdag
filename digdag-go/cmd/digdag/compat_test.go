@@ -403,6 +403,19 @@ server.runtime-info.path=runtime
 	}
 }
 
+func TestCompatBackgroundBooleanCoercion(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", "+a: {sh>: touch wrong}\n+b: {_background: 1, sh>: touch wrong}\n")
+	expectIssues(t, compatibility(t, false, "check", "--compat"), "0 static issues")
+	write(t, "job.dig", "+a: {sh>: touch wrong}\n+b: {_background: '1', sh>: touch wrong}\n")
+	expectIssues(t, compatibility(t, true, "check", "--compat"), "unsupported or invalid setting _background")
+	write(t, "job.dig", "_parallel: true\n+a: {_background: 1, sh>: touch wrong}\n")
+	expectIssues(t, compatibility(t, true, "check", "--compat"), "unsupported or invalid setting _background")
+	write(t, "job.dig", "_parallel: 1\n+a: {sh>: touch wrong}\n")
+	expectIssues(t, compatibility(t, true, "check", "--compat"), "invalid _parallel")
+	expectMissing(t, "wrong")
+}
+
 func TestCompatIncomplete(t *testing.T) {
 	t.Chdir(project(t))
 	expectIssues(t, compatibility(t, true, "check", "--compat"), "no top-level")

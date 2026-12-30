@@ -762,23 +762,17 @@ func disabledTask(body *config.Object) (bool, error) {
 }
 
 func (t *Task) dependency(f config.Field, parallel bool, names map[string]int) (bool, error) {
-	var background bool
 	switch f.Key {
 	case "_background":
-		if f.Value != nil {
-			var err error
-			if t.mode == siblingMode {
-				background, err = config.Boolean(f.Value)
-			} else {
-				background, err = boolean(f.Value)
-			}
-			if err != nil {
-				return false, fmt.Errorf("_background: %w", err)
-			}
+		// Unlike _parallel, Java reads this as a boolean even for integer inputs.
+		background, err := config.Boolean(f.Value)
+		if err != nil {
+			return false, fmt.Errorf("_background: %w", err)
 		}
 		if background && parallel {
 			return false, errors.New("_background: true is invalid under _parallel")
 		}
+		return background, nil
 	case "_after":
 		if !parallel {
 			return false, errors.New("_after requires a parallel parent")
@@ -804,7 +798,7 @@ func (t *Task) dependency(f config.Field, parallel bool, names map[string]int) (
 			}
 		}
 	}
-	return background, nil
+	return false, nil
 }
 
 func (t *Task) compile(body *config.Object, parallel bool, names map[string]int) (bool, error) {

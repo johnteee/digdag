@@ -481,6 +481,71 @@ func TestBackgroundAndEmptyGroups(t *testing.T) {
 	expectFile(t, "trace", "JN")
 }
 
+func TestBackgroundIntegerCoercion(t *testing.T) {
+	for _, value := range []string{"true", "1", "-1"} {
+		t.Run(value, func(t *testing.T) {
+			t.Chdir(project(t))
+			// Neither task may finish before both have started. The join
+			// must see both effects, regardless of their finish order.
+			write(t, "job.dig", `+prep: {sh>: touch prepared}
++a:
+  sh>: |
+    test -f prepared || exit 1
+    touch a
+    i=0; until test -f b; do i=$((i+1)); test $i -lt 200 || exit 2; sleep .02; done
+    touch a.done
++b:
+  _background: `+value+`
+  sh>: |
+    touch b
+    i=0; until test -f a; do i=$((i+1)); test $i -lt 200 || exit 3; sleep .02; done
+    touch b.done
++c: {sh>: test -f a.done && test -f b.done && printf C >> trace}
+`)
+			if err := execute([]string{"check", "job"}); err != nil {
+				t.Fatal(err)
+			}
+			invoke(t, "", "job", "-d", "--no-save", "-t", "2016-01-01")
+			expectMissing(t, "a")
+			invoke(t, "", "job", "--max-task-threads", "2", "-t", "2016-01-01")
+			expectFile(t, "trace", "C")
+		})
+	}
+	for _, value := range []string{"false", "0", "''"} {
+		t.Run(value, func(t *testing.T) {
+			t.Chdir(project(t))
+			// A cold goal includes A only if B has a real upstream edge.
+			write(t, "job.dig", `+a: {sh>: printf A >> trace}
++b: {_background: `+value+`, sh>: printf B >> trace}
++c: {sh>: printf C >> trace}
+`)
+			invoke(t, "", "job", "--goal", "+b", "-t", "2016-01-01")
+			expectFile(t, "trace", "AB")
+			// The goal saved an empty result for C. Only an explicit
+			// start at C should run it without repeating its prerequisites.
+			invoke(t, "", "job")
+			expectFile(t, "trace", "AB")
+			invoke(t, "", "job", "--start", "+c")
+			expectFile(t, "trace", "ABC")
+		})
+	}
+	t.Chdir(project(t))
+	for _, tc := range []struct{ body, message string }{
+		{"_parallel: true\n+a: {_background: 1, sh>: touch wrong}", "_background: true is invalid under _parallel"},
+		{"+a: {sh>: touch wrong}\n+b: {_background: '1', sh>: touch wrong}", "_background"},
+		{"+a: {sh>: touch wrong}\n+b: {_background: 1.0, sh>: touch wrong}", "_background"},
+		{"_parallel: 1\n+a: {sh>: touch wrong}", "_parallel"},
+	} {
+		write(t, "job.dig", tc.body+"\n")
+		invoke(t, tc.message, "job", "-d", "--no-save", "-t", "2016-01-01")
+		if err := execute([]string{"check", "job"}); err == nil || !strings.Contains(err.Error(), tc.message) {
+			t.Fatalf("check %q: %v", tc.body, err)
+		}
+		invoke(t, tc.message, "job", "--rerun", "-t", "2016-01-01")
+		expectMissing(t, "wrong")
+	}
+}
+
 func TestParallelFailureAndRecovery(t *testing.T) {
 	t.Chdir(project(t))
 	write(t, "job.dig", `+group:
