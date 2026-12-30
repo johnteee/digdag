@@ -112,6 +112,14 @@ jobs:
         python3 -B governance/conformance/pg_results.py "$jar" "$go_bin" --pg-bin "$pg_bin"
         python3 -B governance/conformance/python_errors.py "$jar" "$go_bin"
         python3 -B governance/conformance/admission.py "$jar" "$go_bin"
+    - name: Compare cancellation at schedule boundaries, dependencies and submission receipts
+      working-directory: .
+      run: |
+        jar=pkg/digdag-0.10.6-SNAPSHOT.jar
+        go_bin=digdag-go/build/digdag-go
+        python3 -B governance/conformance/overtime.py "$jar" "$go_bin"
+        python3 -B governance/conformance/dependencies.py "$jar" "$go_bin"
+        python3 -B governance/conformance/receipts.py "$jar" "$go_bin"
     - name: Check persistent restart and interrupted delivery
       working-directory: .
       run: |
