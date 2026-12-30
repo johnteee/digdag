@@ -73,6 +73,39 @@ func TestLocalRequireScopeAndResume(t *testing.T) {
 	expectFile(t, "trace", trace+trace)
 }
 
+func TestLocalRequireSessionTime(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "child.dig", "+emit: {sh>: 'echo \"$session_time\" >> trace'}\n")
+	write(t, "parent.dig", `_export: {clock: ' 2016-01-01t00:00z '}
++seed: {require>: child}
++short: {require>: child, session_time: '2016-01-01T00:00Z'}
++evaluated: {require>: child, session_time: '${clock}'}
++zone: {require>: child, session_time: '2016-01-01T08:00+08:00[America/Los_Angeles]'}
++edge: {require>: child, session_time: '2016-01-01T18:00:00.999999999+18:00'}
++after: {sh>: echo after >> trace}
+`)
+	expectIssues(t, compatibility(t, false, "check", "--compat", "--target", "local", "-p", "session_time=PRIVATE"), "0 static issues")
+	expectMissing(t, "trace")
+	invoke(t, "", "parent", "-t", "2016-01-01")
+	expectFile(t, "trace", "2016-01-01T00:00:00+00:00\nafter\n")
+}
+
+func TestRequireSessionTimeCompat(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "child.dig", "+emit: {sh>: touch wrong}\n")
+	write(t, "parent.dig", `+wide: {require>: child, session_time: '2016-01-01T00:00:00+19:00'}
++zone: {require>: child, session_time: '2016-01-01T00:00Z[PRIVATE]'}
++missing: {require>: child, session_time: null}
+`)
+	for _, target := range []string{"local", "server", "scheduler"} {
+		out := compatibility(t, true, "check", "--compat", "--target", target)
+		for _, task := range []string{"wide", "zone", "missing"} {
+			expectIssues(t, out, "+parent+"+task+": invalid require> session_time")
+		}
+	}
+	expectMissing(t, "wrong")
+}
+
 func TestRequireNullOptions(t *testing.T) {
 	for _, key := range []string{"params", "rerun_on", "project_name", "retry_attempt_name"} {
 		t.Run(key, func(t *testing.T) {
@@ -125,6 +158,14 @@ func TestDependencyErrorsCannotBeIgnored(t *testing.T) {
 		{"require>: child, project_id: null, project_name: default", "project_id: expected an integer"},
 		{"require>: child, project_name: default, project_id: 1", "Both project_id and project_name"},
 		{"require>: child, session_time: 2016-01-01", "session_time"},
+		{"require>: child, session_time: '2016-01-01T00:00:00+19:00'", "session_time"},
+		{"require>: child, session_time: '2016-01-01T00:00:00+08:60'", "session_time"},
+		{"require>: child, session_time: '2016-01-01T00:00:00+18:00:01'", "session_time"},
+		{"require>: child, session_time: '2016-01-01T00:00:00+08'", "session_time"},
+		{"require>: child, session_time: '2016-01-01T00:00:00'", "session_time"},
+		{"require>: child, session_time: '2016-01-01T00:00:00,5Z'", "session_time"},
+		{"require>: child, session_time: '2016-01-01T00:00:00.1234567890Z'", "session_time"},
+		{"require>: child, session_time: '2016-01-01T00:00:00Z[Not/Here]'", "session_time"},
 		{"require>: child, params: [bad]", "params"},
 		{"require>: child, params: {command_executor: docker}", "command_executor"},
 		{"require>: child, rerun_on: always", "rerun_on"},

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/treasure-data/digdag/digdag-go/internal/config"
@@ -43,18 +44,27 @@ func requireParams(value any) (*config.Object, error) {
 	return params, ValidateAttemptParams(params)
 }
 
+func requireTime(value any) (time.Time, error) {
+	raw, _ := value.(string)
+	raw = strings.TrimFunc(raw, func(r rune) bool { return r <= ' ' })
+	instant, err := schedule.ParseISOTime(raw, schedule.JacksonInstant)
+	if err != nil || instant.Clock.IsZero() {
+		return time.Time{}, errors.New("require> session_time must be an ISO timestamp with a timezone")
+	}
+	return instant.Clock.Truncate(time.Second), nil
+}
+
 func Require(all, local *config.Object) (Requirement, error) {
 	var req Requirement
 	req.Workflow, _ = all.Get("_command").(string)
 	if req.Workflow == "" {
 		return req, errors.New("require> needs a workflow name")
 	}
-	when, _ := all.Get("session_time").(string)
-	instant, err := time.Parse(time.RFC3339, when)
-	if err != nil || instant.IsZero() {
-		return req, errors.New("require> session_time must be an ISO timestamp with a timezone")
+	var err error
+	req.Time, err = requireTime(all.Get("session_time"))
+	if err != nil {
+		return req, err
 	}
-	req.Time = instant.Truncate(time.Second)
 	req.IgnoreFailure, err = config.Boolean(all.Get("ignore_failure"))
 	if err != nil {
 		return req, fmt.Errorf("ignore_failure: %w", err)

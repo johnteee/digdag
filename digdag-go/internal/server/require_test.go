@@ -64,6 +64,42 @@ func TestRequireSharedAttempt(t *testing.T) {
 	})
 }
 
+func TestRequireSessionTimeSelectsExistingAttempt(t *testing.T) {
+	t.Parallel()
+	f := startFixture(t)
+	child := f.push(t, "child", "one", "+run: {echo>: child}\n")
+	parent := f.push(t, "caller", "one", `+dep: {require>: job, project_name: child, session_time: '${clock}'}
++after: {echo>: after}
+`)
+	seed := decode[attemptInfo](t, f.request("attempts", []byte(fmt.Sprintf(`{"workflowId":%q,"sessionTime":"2016-01-01T00:00:00Z","params":{}}`, child))), 200)
+	f.finished(t, seed, true)
+	for i, tc := range []struct {
+		clock string
+		valid bool
+	}{
+		{"2016-01-01T00:00Z", true},
+		{"2016-01-01T02:00:00.500+02:00", true},
+		{"2016-01-01T00:00:00+19:00", false},
+		{"2016-01-01T00:00:00+08:60", false},
+	} {
+		body := fmt.Sprintf(`{"workflowId":%q,"sessionTime":"2016-01-02T00:00:0%dZ","params":{"clock":%q}}`, parent, i, tc.clock)
+		a := decode[attemptInfo](t, f.request("attempts", []byte(body)), 200)
+		f.finished(t, a, tc.valid)
+		rows := f.taskRows(t, a.ID)
+		p := rows[1].StateParams.PollState
+		if tc.valid {
+			if p == nil || p.Kicked || p.SessionID != seed.SessionID.number() || p.AttemptID != seed.ID.number() || rows[2].State != "success" {
+				t.Fatalf("%s did not reuse the original child: %+v", tc.clock, rows)
+			}
+		} else if p != nil || rows[1].State != "error" || rows[2].State != "blocked" {
+			t.Fatalf("%s selected a child or continued after rejection: %+v", tc.clock, rows)
+		}
+		if len(f.attempts(t)) != i+2 {
+			t.Fatalf("%s started another child", tc.clock)
+		}
+	}
+}
+
 func TestRequireConflictNameAndFinalResult(t *testing.T) {
 	t.Parallel()
 	f := startFixture(t)

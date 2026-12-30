@@ -450,6 +450,12 @@ func (s *scanner) follow(t *Task, all, scope *config.Object, f config.Field) {
 }
 
 func (s *scanner) require(t *Task, all *config.Object, f config.Field) {
+	// The runtime clock replaces inherited values, but not task-local ones.
+	if v := t.Local.Get("session_time"); t.Local.Has("session_time") && !dynamic(v) {
+		if _, err := requireTime(v); err != nil {
+			s.problem(t.FullName, f, "invalid require> session_time")
+		}
+	}
 	if v := all.Get("rerun_on"); !dynamic(v) {
 		if _, err := requireRerunOn(v); err != nil {
 			s.problem(t.FullName, f, "invalid require> rerun_on")
