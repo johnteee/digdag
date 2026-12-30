@@ -1,6 +1,6 @@
 # Go port roadmap
 
-What the [Go implementation](../digdag-go) does not do yet, as of GO-135. The [behavior contracts](README.md) define what a port must preserve; this page only tracks scope. A listing is not permission to start: follow the [change decisions](README.md#change-decisions).
+What the [Go implementation](../digdag-go) does not do yet, as of GO-138. The [behavior contracts](README.md) define what a port must preserve; this page only tracks scope. A listing is not permission to start: follow the [change decisions](README.md#change-decisions).
 
 - **Backlog:** Java implements it, so its observed behavior is the reference. In scope, not scheduled.
 - **Deferred:** Java has no implementation to follow. The approach below is a **guess**, kept so the idea is not lost. It needs a maintainer decision before any code.
@@ -193,6 +193,8 @@ Distinguish this from a **new deadline**: set `duration: '00:00:01'`, sleep two 
 **Script projects and dependencies (GO-130–132).** Run the [params case](README.md#prepared-acceptance-projects) to check nested exports and a generated call after moving the published source. For `py>` and `rb>`, use a writable project root and a local `_workdir` where a real write fails. Compare relative reads and downstream values with a writable control. Check the extracted directory separately: both servers allow writes there. For `_background: 1`, require two workers to signal each other before either finishes and verify that the next task waits for both. With `0`, require sequential execution. Reject `"1"` and reject `1` under `_parallel: true` before dispatch.
 
 **Generated retries and operator flags (GO-133–135).** Run [generated-retry](README.md#prepared-acceptance-projects) to distinguish reuse from repeated writes. Locally and on `server --memory`, compare `require>`'s `ignore_failure` and `wait>`'s `blocking` with each option omitted, boolean, `0`, `1`, `"1"` or `null`. Check Go's `check --compat` separately. A failed child must run once for valid inputs; `1` lets the parent continue but cannot hide a missing target. A blocking wait must reject `poll_interval: 1s`, not `poll_interval: null`. Check the polling state and downstream writes, not elapsed time alone.
+
+**Dependency defaults, branches and restart (GO-136–138).** In local `run` and `server --memory`, vary `require>`'s `params` and `rerun_on` separately, without inherited values. Compare null with omission. Check the child's input, the parent's next task and the selected attempt ID: with a previous failure, `rerun_on: null` must reuse it, `failed` must retry it and `'null'` must fail without selecting a target. For `if>`, compare branch writes and the successor with literal and evaluated strings, including `' true '`, `' false '` and `'null'`. Check Go's `check --compat` separately. A missing condition (`if>: null`) is different: Java runs preceding tasks before failing, while Go rejects it at `run` and `push` before any task writes. Run [generated-restart](README.md#prepared-acceptance-projects) with separate Java and Go histories to check reuse after a clean restart.
 
 ## Deferred
 
