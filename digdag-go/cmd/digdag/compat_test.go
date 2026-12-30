@@ -126,16 +126,21 @@ func TestCompatGCSWaitSelection(t *testing.T) {
 +empty: {gcs_wait>: "", bucket: fixture, object: PRIVATE}
 +defaultPath: {_type: gcs_wait, gcs: {_command: fixture/PRIVATE, bucket: ""}}
 +known: {gcs_wait>: fixture/PRIVATE, bucket: fixture, object: '${PRIVATE}'}
++nullConflict: {gcs_wait>: fixture/PRIVATE, gcs: null, object: 0}
++invalid: {gcs_wait>: fixture/file, gcs: PRIVATE}
 +disabled: {_disable: true, gcs_wait>: fixture/PRIVATE, object: other}
 `)
 	const grant = "-Xconfig.gcs_wait.endpoint=https://127.0.0.1:8443"
 	for _, target := range []string{"server", "scheduler"} {
 		out := compatibility(t, true, "check", "--compat", "--target", target, grant)
-		expectIssues(t, out, "5 static issues, 0 review items", "job.dig:1 +job+inherited: gcs_wait> expects a path or bucket and object, not both",
-			"+job+zero: gcs_wait>", "+job+empty: gcs_wait>", "+job+defaultPath: gcs_wait>", "+job+known: gcs_wait>")
+		expectIssues(t, out, "7 static issues, 0 review items", "job.dig:1 +job+inherited: gcs_wait> expects a path or bucket and object, not both",
+			"+job+zero: gcs_wait>", "+job+empty: gcs_wait>", "+job+defaultPath: gcs_wait>", "+job+known: gcs_wait>",
+			"+job+nullConflict: gcs_wait> expects a path or bucket and object, not both", "+job+invalid: gcs_wait> invalid gcs settings")
 	}
 	write(t, "job.dig", `+masked: {gcs_wait>: gs://fixture/PRIVATE, gcs: {object: other}, object: null}
 +pair: {gcs_wait>: null, gcs: {bucket: fixture, object: 0}}
++nullDefaults: {gcs_wait>: fixture/PRIVATE, gcs: null}
++nullPair: {gcs_wait>: null, gcs: null, bucket: fixture, object: 0}
 +explicit: {_type: gcs_wait, _command: null, gcs: {_command: fixture/PRIVATE}, bucket: fixture, object: 0}
 +blank: {gcs_wait>: null, gcs: {_command: fixture/PRIVATE}, bucket: fixture, object: 0}
 +partial: {gcs_wait>: null, bucket: fixture}

@@ -77,17 +77,13 @@ func CheckCompatibility(opts run.Options) error {
 			if site.GCSWait == "" && target != "local" {
 				issue("requires config.gcs_wait.endpoint on the server")
 			}
-			gcs, err := all.Nested("gcs")
-			if err != nil {
+			raw := all.Get("gcs")
+			gcs, ok := raw.(*config.Object)
+			if raw != nil && !ok {
 				issue("invalid gcs settings")
 				break
 			}
-			get := func(key string) any {
-				if gcs != nil && !all.Has(key) {
-					return gcs.Get(key)
-				}
-				return all.Get(key)
-			}
+			get := func(key string) any { return waitOption(key, all, gcs) }
 			for _, key := range []string{"endpoint", "credential", "timeout", "continue_on_timeout"} {
 				if get(key) != nil {
 					issue("unsupported " + key)
