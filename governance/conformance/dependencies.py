@@ -1,6 +1,7 @@
-"""Compare require> failure, ignore_failure and rerun_on against Java, then Go."""
+"""Compare require> waiting, failure, ignore_failure and rerun_on against Java, then Go."""
 
 import argparse
+from datetime import datetime
 import hashlib
 import http.client
 from pathlib import Path
@@ -9,7 +10,7 @@ import sys
 import tempfile
 
 from prepared import project, push, start
-from recovery import finished, serving, tasks
+from recovery import check_history, finished, serving, tasks, wait_for
 from run import Digdag, FIXTURES, SESSION, TIMEOUT, expect
 
 # Only these reviewed fixture bytes may be copied into a runnable project.
@@ -19,6 +20,8 @@ SOURCES = {
     'require/parent_ignore_failure.dig': '8662f1195ba4940aa154ce4051a15bb6bf7b7358e1a39961da48cdc27a2d7a63',
     'require/parent_rerun_on.dig': 'b25134320fa611fba3ce66d8433ad1164b81a7cedd260b30d43ff25cc1557c2d',
     'require/child_rerun_on.dig': '09d31a954bcf0ba3c497b1a5230f6a316cfaebba0fdc72a756012857b6895823',
+    'require/parent_wait.dig': '2f2411e2685b5b7a9242f9bf2b75dc22bdd960d3ef17b50c35020442488b45e8',
+    'require/child_wait.dig': 'aa5ad86f61edc59bb884bc3ff477d8777cf746df7ea7c6a85244b2ceaec20639',
 }
 # Same six RequireIT.testRerunOnParam cases: session, rerun_on, previous child failed,
 # parent succeeds, child attempt count.
@@ -72,9 +75,56 @@ def child_attempts(server, attempt):
 
 
 def require_task(server, parent):
-    rows = [row for row in tasks(server, parent) if row['fullName'] == '+parent+require']
+    name = f"+{parent['workflow']['name']}+require"
+    rows = [row for row in tasks(server, parent) if row['fullName'] == name]
     expect('require task', len(rows), 1)
     return rows[0]
+
+
+def waiting_case(server):
+    folder = project(server.digdag.root, 'waiting', {
+        name: source('require/' + name) for name in ('child_wait.dig', 'parent_wait.dig')
+    })
+    push(server, folder)
+    child = start(server, folder, 'child_wait')
+    wait_for('child entered wait>', lambda: tasks(server, child),
+             lambda rows: any(t['fullName'] == '+child_wait+wait' and t['state'] == 'retry_waiting'
+                              for t in rows))
+    parent = start(server, folder, 'parent_wait')
+    expect('same logical time', parent['sessionTime'], child['sessionTime'])
+    expect('separate sessions', parent['sessionId'] != child['sessionId'], True)
+
+    def check_target(task):
+        state = task['stateParams']
+        expect('existing child session', str(state['target_session_id']), child['sessionId'])
+        expect('existing child attempt', str(state['target_attempt_id']), child['id'])
+        expect('no new child', state.get('require_kicked', False), False)
+
+    # require> also polls once after learning the result. Read the child last:
+    # a waiting task alone does not prove the two attempts overlapped.
+    pending = wait_for('require> waiting on existing child', lambda: require_task(server, parent),
+                       lambda t: t['state'] in ('retry_waiting', 'success', 'error'))
+    expect('waiting dependency', pending['state'], 'retry_waiting')
+    check_target(pending)
+    expect('no result yet', 'task_finish_success' in pending['stateParams'], False)
+    expect('parent still waiting', server.api('attempts/' + parent['id'])['done'], False)
+    child_path = 'attempts/' + child['id']
+    expect('child still active after target recorded', server.api(child_path)['done'], False)
+
+    # Observe the parent first so waiting for the child cannot mask early success.
+    parent = finished(server, parent)
+    expect('child already done at parent completion', server.api(child_path)['done'], True)
+    child = finished(server, child)
+    final = require_task(server, parent)
+    check_target(final)
+    expect('require> succeeded', final['state'], 'success')
+    expect('child result recorded', final['stateParams']['task_finish_success'], True)
+    child_end = datetime.fromisoformat(child['finishedAt'].replace('Z', '+00:00'))
+    for stamp in (final['updatedAt'], parent['finishedAt']):
+        expect('child finished first', child_end <= datetime.fromisoformat(stamp.replace('Z', '+00:00')), True)
+    check_history(server, {child['id']: child, parent['id']: parent})
+    print(f"  PASS waiting child={child['id']} session={child['sessionId']} "
+          f"overlap=true children=1 child_end={child['finishedAt']} parent_end={parent['finishedAt']}", flush=True)
 
 
 def rerun_cases(server):
@@ -135,6 +185,7 @@ def exercise(binary):
         server_root = root / 'server'
         server_root.mkdir()
         with serving(Digdag(binary, server_root), ['--memory']) as (server, _, _):
+            waiting_case(server)  # Checks the entire fresh history, including retries.
             return rerun_cases(server)
 
 
@@ -150,7 +201,7 @@ def main():
     candidate = exercise(go)
     for key, value in baseline.items():
         expect(key, candidate[key], value)
-    print('PASS require failure, ignore_failure, missing target and rerun_on matrix')
+    print('PASS require waiting, failure, ignore_failure, missing target and rerun_on matrix')
 
 
 if __name__ == '__main__':
