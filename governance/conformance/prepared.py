@@ -711,11 +711,10 @@ def task_graph(rows):
              [names[i] for i in row['upstreams']]) for row in rows]
 
 
-def generated_failure(server):
+def generated_project(root):
     # The independent task distinguishes --resume from --resume-from. Its
     # effects have no ordering constraint relative to the generated tasks.
-    root = server.digdag.root
-    folder = project(root, 'generated', {
+    return project(root, 'generated', {
         'generated.dig': """timezone: UTC
 _parallel: true
 +other:
@@ -742,6 +741,35 @@ def save(outdir, seed):
     digdag.env.store(carried=seed)
 """,
     })
+
+
+def generated_local(build, rerun):
+    folder = generated_project(build.root)
+    out = build.root / 'effects'
+    out.mkdir()
+    args = ['run', 'generated.dig', '-t', SESSION, '-o', 'state', '-p', f'outdir={out}',
+            '-p', 'python=' + sys.executable]
+    build.cli(folder, *args, '-p', 'seed=old', code=1)
+    trace = ['save=old', 'gate=old/old']
+    expect('failed writes', (out / 'trace').read_text().splitlines(), trace)
+    expect('independent write', (out / 'other').read_text().splitlines(), ['old'])
+
+    (out / 'ready').touch()
+    flags = ['--rerun'] if rerun else []
+    build.cli(folder, *args, '-p', 'seed=new', *flags)
+    name = 'rerun' if rerun else 'resume'
+    value = 'new' if rerun else 'old'
+    if rerun:
+        trace.append('save=new')
+    trace.extend(f'{task}=new/{value}' for task in ('gate', 'check', 'after'))
+    expect(name + ' writes', (out / 'trace').read_text().splitlines(), trace)
+    expect(name + ' independent writes', (out / 'other').read_text().splitlines(), ['old', 'new'] if rerun else ['old'])
+    print(f'  PASS generated local {name}, stored value, check and downstream effects', flush=True)
+
+
+def generated_failure(server):
+    root = server.digdag.root
+    folder = generated_project(root)
     push(server, folder)
     out = root / 'retry-effects'
     out.mkdir()
@@ -945,7 +973,7 @@ def main():
     parser.add_argument('jar', type=Path)
     parser.add_argument('native', type=Path)
     cases = ('local', 'publication', 'sessions', 'runtime', 'sla', 'shutdown', 'catalog', 'include', 'arrays',
-             'params', 'generated-retry', 'generated-restart')
+             'params', 'generated-local', 'generated-retry', 'generated-restart')
     parser.add_argument('--case', choices=cases, action='append')
     args = parser.parse_args()
     java, go = args.jar.resolve(strict=True), args.native.resolve(strict=True)
@@ -971,6 +999,9 @@ def main():
                     catalog_cases(server, clients)
             if 'local' in selected:
                 local_cases(runtime('local'))
+            if 'generated-local' in selected:
+                generated_local(runtime('generated-resume'), rerun=False)
+                generated_local(runtime('generated-rerun'), rerun=True)
             if selected.intersection(('publication', 'sessions', 'runtime', 'generated-retry')):
                 build = runtime('server')
                 with serving(build, ['--memory'], '-Xlog-server.type=local',
