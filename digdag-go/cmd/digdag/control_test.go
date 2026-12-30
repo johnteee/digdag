@@ -8,6 +8,39 @@ import (
 	"testing"
 )
 
+func TestIfStringConditions(t *testing.T) {
+	for _, tc := range []struct{ condition, want string }{
+		{"' true '", "TA"},
+		{"' false '", "FA"},
+		{"'null'", "FA"},
+		{"${enabled}", "TA"},
+		{"${disabled}", "FA"},
+	} {
+		t.Run(tc.condition, func(t *testing.T) {
+			t.Chdir(project(t))
+			write(t, "job.dig", `+choose:
+  _export: {enabled: ' true ', disabled: ' false '}
+  if>: `+tc.condition+`
+  _do: {sh>: printf T >> trace}
+  _else_do: {sh>: printf F >> trace}
++after: {sh>: printf A >> trace}
+`)
+			compatibility(t, false, "check", "--compat")
+			invoke(t, "", "job")
+			expectFile(t, "trace", tc.want)
+		})
+	}
+}
+
+func TestIfNullCommandRejectedBeforeEffects(t *testing.T) {
+	t.Chdir(project(t))
+	write(t, "job.dig", `+before: {sh>: touch wrong}
++choose: {if>: null, _else_do: {sh>: touch wrong}}
+`)
+	invoke(t, "if> requires a command", "job")
+	expectMissing(t, "wrong")
+}
+
 func TestIterationScopeAndResume(t *testing.T) {
 	t.Chdir(project(t))
 	write(t, "job.dig", `_export: {i: outer}

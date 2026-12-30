@@ -24,15 +24,7 @@ func Conditional(params *config.Object) (*config.Object, error) {
 	if (yes == nil || len(yes.Fields) == 0) && (no == nil || len(no.Fields) == 0) {
 		return nil, errors.New("both _do and _else_do are not specified")
 	}
-	condition := params.Get("_command")
-	if n, ok := condition.(int64); ok {
-		condition = n != 0
-	}
-	// A missing ${...} becomes an empty string. Java reads that as false.
-	if condition == nil || condition == "" {
-		condition = false
-	}
-	choose, err := boolean(condition)
+	choose, err := config.Boolean(params.Get("_command"))
 	if err != nil {
 		return nil, fmt.Errorf("if>: %w", err)
 	}
